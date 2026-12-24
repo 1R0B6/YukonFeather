@@ -9,14 +9,14 @@ Logs are saved to any writable attached USB stick if found, falling back to
 ~/Desktop if no USB stick is available or if a USB write error occurs.
 
 Runs an AST-based module version compatibility check on boot against this file's
-3-part base version (e.g. 0.1.1.3 -> base 0.1.1, allowing 0.1.1 and 0.1.1.x).
+3-part base version (e.g. 0.1.1.4 -> base 0.1.1, allowing 0.1.1 and 0.1.1.x).
 
 Keep all sibling modules in the same directory as this file:
   config.py, utils.py, hardware_io.py, telemetry_state.py,
   logger_controller.py, fw_updater.py, hud_widgets.py, hud_gui.py,
   hud_tab_decoded.py, hud_tab_sensors.py, hud_tab_logs.py
 
-Version: V0.1.1.3
+Version: V0.1.1.4
 """
 
 from __future__ import annotations
@@ -62,8 +62,8 @@ from utils import (
     ui_stop_requested,
 )
 
-__version__ = "0.1.1.3"
-VERSION_TAG = "V0.1.1.3"
+__version__ = "0.1.1.4"
+VERSION_TAG = "V0.1.1.4"
 
 log = logging.getLogger("feather_logger")
 

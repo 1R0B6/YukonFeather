@@ -5,7 +5,7 @@ Reusable Tkinter HUD styling helpers, cached widget updaters, card/pill
 factories, persistent (no-delete-all) Canvas chart/bar views tuned for
 Raspberry Pi 3, raw CAN log formatting/filtering, and the SW Update / System Power dialog.
 
-Version: V0.1.1.3
+Version: V0.1.1.4
 """
 
 from __future__ import annotations
@@ -28,15 +28,14 @@ from config import (
     BG_MAIN,
     BG_WELL,
     BORDER_SUBTLE,
-    DESKTOP_DIR,
     FG_DIM,
     FG_MUTED,
     FG_TEXT,
     FW_BIN_NAME,
-    FW_BIN_URL,
-    LOGGER_SCRIPT_NAME,
-    LOGGER_UPDATE_URL,
+    GITHUB_RAW_BASE,
+    PYTHON_UPDATE_FILES,
     SPARKLINE_POINTS,
+    UPDATE_TARGET_DIR,
 )
 from fw_updater import run_feather_fw_update
 from telemetry_state import FrameRecord
@@ -45,8 +44,8 @@ from utils import is_os_shutdown_requested, request_os_shutdown, restart_request
 if TYPE_CHECKING:
     from logger_controller import LoggerController
 
-__version__ = "0.1.1.3"
-VERSION_TAG = "V0.1.1.3"
+__version__ = "0.1.1.4"
+VERSION_TAG = "V0.1.1.4"
 
 
 def apply_hud_style(root) -> None:
@@ -408,7 +407,10 @@ def open_sw_update_dialog(
 
     tk.Label(
         modal,
-        text=f"GitHub curl -> {DESKTOP_DIR} ({LOGGER_SCRIPT_NAME} + {FW_BIN_NAME}) -> Flash Feather",
+        text=(
+            f"GitHub curl -> {UPDATE_TARGET_DIR} "
+            f"({len(PYTHON_UPDATE_FILES)} .py modules + {FW_BIN_NAME}) -> Flash Feather"
+        ),
         bg=BG_CARD, fg=FG_TEXT, font=("DejaVu Sans", 9, "bold"),
         anchor="w", wraplength=650,
     ).pack(fill="x", padx=12, pady=(10, 4))
@@ -446,7 +448,12 @@ def open_sw_update_dialog(
     ).pack(fill="x", pady=(2, 0))
 
     ui_q: queue.Queue[Optional[str]] = queue.Queue()
-    update_result: dict[str, bool] = {"py_updated": False, "fw_flashed": False}
+    update_result: dict[str, Any] = {
+        "py_updated": False,
+        "py_updated_count": 0,
+        "fw_flashed": False,
+        "py_failed": [],
+    }
     confirm_ref: list[Optional[tk.Toplevel]] = [None]
 
     def append_line(text: str) -> None:
@@ -455,11 +462,15 @@ def open_sw_update_dialog(
         out_box.see("end")
         out_box.config(state="disabled")
 
-    append_line("Ready. If Wi-Fi/network is connected, curl will download latest:")
-    append_line(f"  - {LOGGER_UPDATE_URL}")
-    append_line(f"  - {FW_BIN_URL}")
-    append_line("Note: Only feather_logger.py & .bin are downloaded; tap 'Restart Logger' to reload.")
-    append_line("Then flash Feather M4 (.bin), reset UART, and send LOG_ON.")
+    append_line("Ready. If Wi-Fi/network is connected, curl will download from:")
+    append_line(f"  {GITHUB_RAW_BASE}")
+    append_line(f"  - {len(PYTHON_UPDATE_FILES)} Python modules:")
+    for idx in range(0, len(PYTHON_UPDATE_FILES), 4):
+        chunk = ", ".join(PYTHON_UPDATE_FILES[idx:idx + 4])
+        append_line(f"      {chunk}")
+    append_line(f"  - Firmware: {FW_BIN_NAME}")
+    append_line("All .py files validate before replacing (all-or-nothing).")
+    append_line("Tap 'Restart Logger' after update to reload updated modules.")
     append_line("Ensure only YukonFeather is plugged in (or TARGET_SERIAL_NUMBER is set).")
 
     def set_action_buttons(enabled: bool) -> None:
@@ -494,7 +505,9 @@ def open_sw_update_dialog(
             return
         controller.fw_update_active.set()
         update_result["py_updated"] = False
+        update_result["py_updated_count"] = 0
         update_result["fw_flashed"] = False
+        update_result["py_failed"] = []
         btn_restart.config(bg="#263547", fg=ACCENT_CYAN)
         btn_fw_update.config(state="disabled")
         set_action_buttons(False)

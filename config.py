@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
 config.py
-Shared configuration constants, GPIO pin assignments, OTA URLs, sensor bounds,
-USB-first CSV logging settings, CSV schema, module manifest, and 7" (800x480)
-HUD theme settings for Yukon Data Logger.
+Shared configuration constants, GPIO pin assignments, OTA URLs (all 12 Python
+modules + YukonFeather.bin), sensor bounds, USB-first CSV logging settings,
+CSV schema, module manifest, and 7" (800x480) HUD theme settings for
+Yukon Data Logger.
 
-Version: V0.1.1.3
+Version: V0.1.1.4
 """
 
 from __future__ import annotations
@@ -19,8 +20,8 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # Version Information
 # ---------------------------------------------------------------------------
-__version__ = "0.1.1.3"
-VERSION_TAG = "V0.1.1.3"
+__version__ = "0.1.1.4"
+VERSION_TAG = "V0.1.1.4"
 BASE_VERSION = "0.1.1"
 APP_NAME = "Yukon Data Logger"
 
@@ -82,13 +83,39 @@ UART_KEEPALIVE_SEC = 0.0            # 0 = sticky; set e.g. 3.0 if Feather watchd
 MAX_SERIAL_LINE_BYTES = 4096
 
 # ---------------------------------------------------------------------------
-# GitHub OTA Download & Firmware Update (.bin only — raw URLs, NOT /blob/)
+# GitHub OTA Download & Firmware Update (.bin + all 12 Python modules)
+# Raw URLs MUST use raw.githubusercontent.com, NOT github.com/.../blob/...
 # ---------------------------------------------------------------------------
 GITHUB_RAW_BASE = "https://raw.githubusercontent.com/1R0B6/YukonFeather/main"
 LOGGER_SCRIPT_NAME = "feather_logger.py"
 FW_BIN_NAME = "YukonFeather.bin"
 LOGGER_UPDATE_URL = f"{GITHUB_RAW_BASE}/{LOGGER_SCRIPT_NAME}"
 FW_BIN_URL = f"{GITHUB_RAW_BASE}/{FW_BIN_NAME}"
+
+# All 12 Python modules downloaded atomically to UPDATE_TARGET_DIR (~/Desktop)
+PYTHON_UPDATE_FILES = (
+    "config.py",
+    "feather_logger.py",
+    "fw_updater.py",
+    "hardware_io.py",
+    "hud_gui.py",
+    "hud_tab_decoded.py",
+    "hud_tab_logs.py",
+    "hud_tab_sensors.py",
+    "hud_widgets.py",
+    "logger_controller.py",
+    "telemetry_state.py",
+    "utils.py",
+)
+
+# Explicit raw download URL mapping converted from the GitHub /blob/main/ links
+PYTHON_UPDATE_URLS = {
+    name: f"{GITHUB_RAW_BASE}/{name}" for name in PYTHON_UPDATE_FILES
+}
+
+# Only the entry point receives the executable bit (0o755); siblings get 0o644
+PYTHON_EXECUTABLE_FILES = (LOGGER_SCRIPT_NAME,)
+PYTHON_MIN_FILE_BYTES = 128         # Reject empty/truncated stubs while allowing small helpers
 
 CURL_BIN = shutil.which("curl") or "curl"
 CURL_CONNECT_TIMEOUT_SEC = 5
@@ -199,3 +226,4 @@ def resolve_desktop_dir() -> Path:
 
 
 DESKTOP_DIR = resolve_desktop_dir()
+UPDATE_TARGET_DIR = DESKTOP_DIR
