@@ -6,7 +6,7 @@ Python/YukonFeather version pill), 7-tab ttk Notebook including Version tab
 with boot-time module compatibility matrix, active-tab-only TelemetryState
 snapshot collection, cached widget updates, and RPi 3-tuned refresh loop.
 
-Version: V0.1.1.1
+Version: V0.1.1.2
 """
 
 from __future__ import annotations
@@ -59,8 +59,8 @@ from utils import (
     stop_requested,
 )
 
-__version__ = "0.1.1.1"
-VERSION_TAG = "V0.1.1.1"
+__version__ = "0.1.1.2"
+VERSION_TAG = "V0.1.1.2"
 
 log = logging.getLogger("feather_logger")
 
@@ -107,6 +107,7 @@ def _snapshot_state(
                 "rpm": state.rpm_0c9,
                 "clt_c": state.coolant_c_4c1,
                 "can_v": state.can_volt_12a,
+                "ina_online": state.ina_online,
                 "ina_v": state.ina_bus_v,
                 "cnt_3f9": state.counter_3f9,
                 "cnt_3f9_hex": state.counter_3f9_hex,
