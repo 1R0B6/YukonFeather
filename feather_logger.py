@@ -5,6 +5,7 @@ Raspberry Pi 3 + Sleepy Pi 2 UART/I2C Telemetry Logger & 7" (800x480) HUD
 for YukonFeather.ino + Raspberry Pi I2C SCD-30 CO2/Temp/RH Sensor.
 
 Key Behaviors:
+  - Launches fullscreen by default (use --windowed to opt out; F11/Esc toggle).
   - Sleepy Pi 2 GPIO (RPi.GPIO BCM mode, matching shutdowncheck.py):
       * BCM 25 (OUT) driven HIGH immediately to signal Pi running.
       * BCM 24 (IN)  active HIGH triggers LOG_OFF, CSV sync, and `sudo shutdown -h now`.
@@ -15,9 +16,10 @@ Key Behaviors:
   - Sends "VIEW:<TAB>\\n" over UART whenever the active tab changes (and after LOG_ON).
   - Logs valid 8-column CSV rows to ~/Desktop/yukon_PENDING_*.csv until the first
     valid GPS UTC timestamp arrives, then renames to ~/Desktop/yukon_YYYYMMDD_HHMMSSZ.csv.
-  - Provides a thread-safe "SW Update" button that pauses serial logging, triggers
-    a 1200-baud bootloader reset, and runs `bossac` using ~/Desktop/YukonFeather.bin
-    (or converts ~/Desktop/YukonFeather.hex if objcopy is installed).
+  - Provides a thread-safe "SW Update" button that (when connected to Wi-Fi/network)
+    uses `curl` to download feather_logger.py and YukonFeather.bin from GitHub raw
+    URLs to ~/Desktop, validates them, flashes the Feather M4 with `bossac`, resets
+    the UART connection, and sends LOG_ON + active VIEW.
   - 6-tab Tkinter dashboard sized for a 7" (800x480) display.
 """
 
@@ -28,6 +30,7 @@ import logging
 import math
 import os
 import pwd
+import py_compile
 import queue
 import re
 import shutil
@@ -42,7 +45,7 @@ import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import serial
 import serial.tools.list_ports
@@ -78,14 +81,32 @@ RECONNECT_DELAY_SEC = 2.0
 UART_KEEPALIVE_SEC = 0.0         # 0 = sticky; set e.g. 3.0 if Feather watchdog is enabled
 MAX_SERIAL_LINE_BYTES = 4096
 
-# Firmware Update (Mac -> ~/Desktop/YukonFeather.bin or optional .hex)
+# GitHub OTA Download & Firmware Update (.bin only — raw URLs, NOT /blob/)
+GITHUB_RAW_BASE = "https://raw.githubusercontent.com/1R0B6/YukonFeather/main"
+LOGGER_SCRIPT_NAME = "feather_logger.py"
 FW_BIN_NAME = "YukonFeather.bin"
-FW_HEX_NAME = "YukonFeather.hex"          # Auto-converted only if objcopy is installed
+LOGGER_UPDATE_URL = f"{GITHUB_RAW_BASE}/{LOGGER_SCRIPT_NAME}"
+FW_BIN_URL = f"{GITHUB_RAW_BASE}/{FW_BIN_NAME}"
+
+CURL_BIN = shutil.which("curl") or "curl"
+CURL_CONNECT_TIMEOUT_SEC = 5
+CURL_MAX_TIME_SEC = 60
+
 BOSSAC_BIN = shutil.which("bossac") or "bossac"
 BOSSAC_OFFSET = "0x4000"                  # Feather M4 CAN UF2 bootloader size (16 KB)
 BOSSAC_PORT_BASENAME_ONLY = True          # True -> "ttyACM0" (Arduino platform.txt style)
 BOSSAC_TIMEOUT_SEC = 60
 BOOTLOADER_WAIT_SEC = 10.0
+UART_RECONNECT_WAIT_SEC = 12.0
+UART_ACK_WAIT_SEC = 2.5
+
+# Feather M4 CAN (ATSAME51J19A) sanity bounds for .bin validation
+FEATHER_MIN_BIN_BYTES = 4096
+FEATHER_MAX_BIN_BYTES = (512 - 16) * 1024  # 512 KB flash minus 16 KB bootloader
+FEATHER_APP_START_ADDR = 0x00004000
+FEATHER_FLASH_END_ADDR = 0x00080000
+FEATHER_RAM_START_ADDR = 0x20000000
+FEATHER_RAM_END_ADDR = 0x20040000
 
 # SCD-30 on Raspberry Pi I2C Bus
 SCD30_ENABLED = True
@@ -175,6 +196,19 @@ def resolve_desktop_dir() -> Path:
 
 
 DESKTOP_DIR = resolve_desktop_dir()
+
+
+def chown_for_sudo_user(path: Path) -> None:
+    if os.geteuid() != 0:
+        return
+    sudo_user = os.environ.get("SUDO_USER")
+    if not sudo_user:
+        return
+    try:
+        pw = pwd.getpwnam(sudo_user)
+        os.chown(path, pw.pw_uid, pw.pw_gid)
+    except (KeyError, OSError):
+        pass
 
 
 def parse_kv_note(note: str) -> dict[str, str]:
@@ -349,11 +383,9 @@ class Scd30Reader:
             raise RuntimeError("python3-smbus2 not installed")
         self.close()
         self.bus = SMBus(self.bus_num)
-        # Set measurement interval once at startup (writes to sensor NVM)
         interval_sec = max(2, min(1800, int(interval_sec)))
         self._write_cmd_arg(0x4600, interval_sec)
         time.sleep(0.02)
-        # Trigger continuous measurement with ambient pressure compensation disabled (0 mbar)
         self._write_cmd_arg(0x0010, 0x0000)
         time.sleep(0.02)
 
@@ -539,6 +571,10 @@ class TelemetryState:
             self.last_seen_ids.clear()
             self.conn_status = "RECONNECT"
             self.port_name = "—"
+
+    def is_uart_linked(self) -> bool:
+        with self.lock:
+            return self.uart_linked
 
     def estimate_timestamp_ms(self) -> int:
         now = time.monotonic()
@@ -795,6 +831,9 @@ class LoggerController:
         self.fw_update_active = threading.Event()
         self.last_connected_port: Optional[str] = None
 
+        self.connect_gen = 0
+        self.connect_cond = threading.Condition(threading.Lock())
+
         self.serial_thread: Optional[threading.Thread] = None
         self.scd_thread: Optional[threading.Thread] = None
 
@@ -815,6 +854,30 @@ class LoggerController:
             v = self.pending_view
             self.pending_view = None
             return v
+
+    def get_connect_gen(self) -> int:
+        with self.connect_cond:
+            return self.connect_gen
+
+    def wait_for_uart_reconnect(self, prev_gen: int, timeout_sec: float = UART_RECONNECT_WAIT_SEC) -> Optional[str]:
+        deadline = time.monotonic() + timeout_sec
+        with self.connect_cond:
+            while self.connect_gen <= prev_gen and not is_stopping():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.connect_cond.wait(timeout=min(0.25, remaining))
+            if self.connect_gen > prev_gen:
+                return self.last_connected_port
+            return None
+
+    def wait_for_uart_ack(self, timeout_sec: float = UART_ACK_WAIT_SEC) -> bool:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline and not is_stopping():
+            if self.state.is_uart_linked():
+                return True
+            time.sleep(0.1)
+        return self.state.is_uart_linked()
 
     def pause_for_fw_update(self, timeout: float = 4.0) -> bool:
         self.fw_pause_requested.set()
@@ -1083,8 +1146,13 @@ class LoggerController:
                         baudrate=BAUD_RATE,
                         timeout=SERIAL_TIMEOUT_SEC,
                     )
+                    # Clean USB CDC session reset at 115200 baud (won't trigger 1200-baud bootloader)
+                    ser.dtr = False
+                    time.sleep(0.05)
                     ser.dtr = True
                     ser.reset_input_buffer()
+                    ser.reset_output_buffer()
+                    time.sleep(0.1)
 
                     with self.ser_lock:
                         self.ser = ser
@@ -1105,6 +1173,10 @@ class LoggerController:
                     log.info("Syncing active view to Feather: VIEW:%s", init_view)
                     self.send_command(f"VIEW:{init_view}")
 
+                    with self.connect_cond:
+                        self.connect_gen += 1
+                        self.connect_cond.notify_all()
+
                     while not self.cmd_queue.empty():
                         try:
                             self.cmd_queue.get_nowait()
@@ -1116,13 +1188,11 @@ class LoggerController:
                     last_keepalive = time.monotonic()
 
                     while not is_stopping() and not self.fw_pause_requested.is_set():
-                        # Send latest pending VIEW change (coalesced)
                         pview = self._pop_pending_view()
                         if pview is not None:
                             log.info("Sending view change to Feather: VIEW:%s", pview)
                             self.send_command(f"VIEW:{pview}")
 
-                        # Service button commands (g / r / s)
                         while not self.cmd_queue.empty():
                             try:
                                 cmd = self.cmd_queue.get_nowait()
@@ -1205,7 +1275,7 @@ class LoggerController:
 
 
 # ---------------------------------------------------------------------------
-# Helpers & Firmware Update Routines
+# Helpers, GitHub curl Download & Firmware Update Routines
 # ---------------------------------------------------------------------------
 def is_stopping() -> bool:
     return shutdown_requested.is_set() or stop_requested.is_set() or crash_requested.is_set()
@@ -1297,63 +1367,230 @@ def find_bootloader_port(
     return None
 
 
-def resolve_firmware_file() -> tuple[Optional[Path], Optional[Path], str]:
-    """
-    Returns (bin_path, temp_dir_to_cleanup, error_msg).
-    Prefers ~/Desktop/YukonFeather.bin; falls back to converting YukonFeather.hex
-    only if arm-none-eabi-objcopy or objcopy is installed.
-    """
-    bin_path = DESKTOP_DIR / FW_BIN_NAME
-    if bin_path.is_file():
-        return bin_path, None, ""
-
-    hex_path = DESKTOP_DIR / FW_HEX_NAME
-    if hex_path.is_file():
-        objcopy = shutil.which("arm-none-eabi-objcopy") or shutil.which("objcopy")
-        if not objcopy:
-            return (
-                None,
-                None,
-                f"Found {hex_path.name}, but Feather M4 CAN uses .bin (not .hex) and "
-                "no objcopy tool is installed. Export a .bin from Arduino IDE "
-                f"as {bin_path} (Sketch -> Export Compiled Binary).",
-            )
-        tmp_dir = Path(tempfile.mkdtemp(prefix="yukon_fw_"))
-        out_bin = tmp_dir / "YukonFeather.bin"
+def detect_network_state() -> tuple[bool, str]:
+    """Returns (has_link, description). Checks Wi-Fi (wl*) first, then wired/USB."""
+    net_dir = Path("/sys/class/net")
+    if not net_dir.is_dir():
+        return True, "network state unknown"
+    wifi_up: list[str] = []
+    other_up: list[str] = []
+    for iface in sorted(net_dir.iterdir()):
+        name = iface.name
+        if name == "lo":
+            continue
+        state_file = iface / "operstate"
         try:
-            res = subprocess.run(
-                [objcopy, "-I", "ihex", "-O", "binary", str(hex_path), str(out_bin)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except Exception as exc:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return None, None, f"objcopy error: {exc}"
-        if res.returncode != 0 or not out_bin.is_file():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return None, None, f"objcopy failed:\n{res.stderr or res.stdout}"
-        return out_bin, tmp_dir, ""
-
-    return (
-        None,
-        None,
-        f"No firmware found on {DESKTOP_DIR}.\n"
-        f"Copy {FW_BIN_NAME} (preferred for Feather M4) to {DESKTOP_DIR}.",
-    )
+            oper = state_file.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if oper == "up":
+            if name.startswith(("wlan", "wl")):
+                wifi_up.append(name)
+            elif name.startswith(("eth", "en", "usb")):
+                other_up.append(name)
+    if wifi_up:
+        return True, f"Wi-Fi link up ({', '.join(wifi_up)})"
+    if other_up:
+        return True, f"Network link up ({', '.join(other_up)})"
+    return False, "No active Wi-Fi/network interface"
 
 
-def run_feather_fw_update(controller: LoggerController, emit) -> bool:
-    """Runs in a worker thread. `emit(msg)` sends text lines safely to the GUI queue."""
+def validate_feather_bin(path: Path) -> tuple[bool, str]:
+    """Sanity-checks size, HTML guard, and SAME51J19A Cortex-M4 vector table."""
+    try:
+        size = path.stat().st_size
+        if size < FEATHER_MIN_BIN_BYTES:
+            return False, f"File too small ({size} bytes)."
+        if size > FEATHER_MAX_BIN_BYTES:
+            return False, f"File too large for Feather M4 CAN ({size:,} bytes > {FEATHER_MAX_BIN_BYTES:,})."
+        with open(path, "rb") as f:
+            head = f.read(64)
+    except OSError as exc:
+        return False, f"Could not read binary: {exc}"
+
+    lead = head.lstrip().lower()
+    if lead.startswith((b"<!doctype", b"<html", b"<head", b"{")):
+        return False, "Downloaded file looks like HTML/JSON, not raw firmware .bin (check raw GitHub URL)."
+
+    if len(head) < 8:
+        return False, "Binary header truncated."
+    sp, reset_vec = struct.unpack("<II", head[:8])
+    if not (FEATHER_RAM_START_ADDR <= sp <= FEATHER_RAM_END_ADDR and (sp & 0x3) == 0):
+        return False, f"Unexpected stack pointer 0x{sp:08X} (not a valid Feather M4 .bin)."
+    if not (FEATHER_APP_START_ADDR <= reset_vec < FEATHER_FLASH_END_ADDR and (reset_vec & 1) == 1):
+        return False, (
+            f"Unexpected reset vector 0x{reset_vec:08X} "
+            f"(expected odd Thumb address in 0x{FEATHER_APP_START_ADDR:08X}–0x{FEATHER_FLASH_END_ADDR - 1:08X})."
+        )
+    return True, f"Valid Feather M4 binary ({size:,} bytes, SP=0x{sp:08X}, RST=0x{reset_vec:08X})."
+
+
+def validate_python_script(path: Path) -> tuple[bool, str]:
+    """Checks non-empty, not HTML, and valid Python syntax without littering __pycache__."""
+    try:
+        size = path.stat().st_size
+        if size < 500:
+            return False, f"Python file too small ({size} bytes)."
+        with open(path, "rb") as f:
+            head = f.read(64)
+    except OSError as exc:
+        return False, f"Could not read script: {exc}"
+
+    lead = head.lstrip().lower()
+    if lead.startswith((b"<!doctype", b"<html", b"<head")):
+        return False, "Downloaded file looks like HTML, not Python (check raw GitHub URL)."
+
+    tmp_pyc = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".pyc", delete=False) as tf:
+            tmp_pyc = tf.name
+        py_compile.compile(str(path), cfile=tmp_pyc, doraise=True)
+    except py_compile.PyCompileError as exc:
+        return False, f"Python syntax check failed: {exc}"
+    finally:
+        if tmp_pyc:
+            try:
+                os.unlink(tmp_pyc)
+            except OSError:
+                pass
+    return True, f"Valid Python script ({size:,} bytes)."
+
+
+def curl_download_file(
+    url: str,
+    dest_path: Path,
+    validator: Callable[[Path], tuple[bool, str]],
+    mode: int,
+    emit: Callable[[str], None],
+) -> tuple[str, str]:
+    """
+    Downloads `url` via `curl` to a temp file in `dest_path.parent`, validates it,
+    then atomically replaces `dest_path`.
+    Returns (status, message) where status is "OK", "OFFLINE", or "ERROR".
+    """
+    curl_bin = shutil.which(CURL_BIN) or (CURL_BIN if os.path.isfile(CURL_BIN) else None)
+    if not curl_bin:
+        return "ERROR", "`curl` not found on PATH."
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=dest_path.parent,
+            prefix=f".{dest_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+
+        cmd = [
+            curl_bin,
+            "-fsSL",
+            "--retry", "2",
+            "--retry-delay", "1",
+            "--connect-timeout", str(CURL_CONNECT_TIMEOUT_SEC),
+            "--max-time", str(CURL_MAX_TIME_SEC),
+            "-o", str(tmp_path),
+            url,
+        ]
+        emit(f"curl -> {dest_path.name}")
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=CURL_MAX_TIME_SEC + 15,
+            check=False,
+        )
+        if res.returncode != 0:
+            err_txt = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+            if res.returncode in (6, 7, 28):
+                return "OFFLINE", f"Unreachable ({err_txt})"
+            return "ERROR", f"curl failed (code {res.returncode}): {err_txt}"
+
+        valid, vmsg = validator(tmp_path)
+        if not valid:
+            return "ERROR", vmsg
+
+        os.chmod(tmp_path, mode)
+        chown_for_sudo_user(tmp_path)
+        os.replace(tmp_path, dest_path)
+        tmp_path = None
+        return "OK", f"Saved {dest_path} — {vmsg}"
+    except subprocess.TimeoutExpired:
+        return "OFFLINE", f"curl timed out downloading {url}"
+    except Exception as exc:
+        return "ERROR", f"Download error: {exc}"
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def run_feather_fw_update(controller: LoggerController, emit: Callable[[str], None]) -> bool:
+    """
+    Runs in a worker thread:
+      1. If connected to Wi-Fi/network, uses curl to download feather_logger.py and
+         YukonFeather.bin from raw GitHub URLs to ~/Desktop (with validation).
+      2. Pauses UART logger (sends LOG_OFF & closes port).
+      3. Triggers 1200-baud bootloader reset and flashes YukonFeather.bin via bossac.
+      4. Resets UART connection, sends LOG_ON + active VIEW, and waits for ack.
+    """
     if shutdown_requested.is_set():
         emit("ABORTED: Sleepy Pi 2 shutdown is active.")
         return False
 
-    bin_path, tmp_dir, err = resolve_firmware_file()
-    if not bin_path:
-        emit(f"ERROR: {err}")
+    bin_path = DESKTOP_DIR / FW_BIN_NAME
+    logger_path = DESKTOP_DIR / LOGGER_SCRIPT_NAME
+
+    # --- Step 1: Download updates from GitHub via curl if online ---
+    has_net, net_desc = detect_network_state()
+    emit(f"Network check: {net_desc}")
+
+    offline = not has_net
+    if has_net:
+        py_status, py_msg = curl_download_file(
+            LOGGER_UPDATE_URL, logger_path, validate_python_script, 0o755, emit
+        )
+        if py_status == "OK":
+            emit(f"OK: {py_msg}")
+            emit("Note: Updated feather_logger.py will take effect on next restart.")
+        elif py_status == "OFFLINE":
+            offline = True
+            emit(f"OFFLINE: {py_msg} — skipping GitHub downloads.")
+        else:
+            emit(f"WARN (feather_logger.py): {py_msg}")
+
+        if not offline:
+            bin_status, bin_msg = curl_download_file(
+                FW_BIN_URL, bin_path, validate_feather_bin, 0o644, emit
+            )
+            if bin_status == "OK":
+                emit(f"OK: {bin_msg}")
+            elif bin_status == "OFFLINE":
+                offline = True
+                emit(f"OFFLINE: {bin_msg} — falling back to local Desktop .bin if present.")
+            else:
+                emit(f"ERROR ({FW_BIN_NAME}): {bin_msg}")
+                emit("ABORTED: Fix GitHub firmware error before flashing (avoiding stale local .bin).")
+                return False
+    else:
+        emit("Offline — skipping GitHub download; checking local Desktop firmware...")
+
+    # --- Step 2: Validate local .bin and bossac before touching UART ---
+    if not bin_path.is_file():
+        emit(
+            f"ERROR: {bin_path} not found.\n"
+            f"Connect to Wi-Fi or copy {FW_BIN_NAME} to {DESKTOP_DIR} and retry."
+        )
         return False
+
+    valid_bin, vbin_msg = validate_feather_bin(bin_path)
+    if not valid_bin:
+        emit(f"ERROR: Local {bin_path.name} failed validation: {vbin_msg}")
+        return False
+    emit(f"Firmware ready: {vbin_msg}")
 
     bossac_bin = shutil.which(BOSSAC_BIN) or (BOSSAC_BIN if os.path.isfile(BOSSAC_BIN) else None)
     if not bossac_bin:
@@ -1361,17 +1598,17 @@ def run_feather_fw_update(controller: LoggerController, emit) -> bool:
             "ERROR: `bossac` not found on PATH.\n"
             "Install a SAMD51/SAME51-capable bossac (1.8+/1.9.x) and retry."
         )
-        if tmp_dir:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
         return False
 
-    emit(f"Firmware: {bin_path} ({bin_path.stat().st_size:,} bytes)")
+    # --- Step 3: Pause UART, reset into bootloader, flash with bossac ---
     controller.log_sys_event(f"cmd=SW_UPDATE;state=START;file={bin_path.name}")
-
+    gen_before = controller.get_connect_gen()
+    paused = False
     ok = False
     try:
         emit("Sending LOG_OFF and releasing serial port...")
-        if not controller.pause_for_fw_update(timeout=4.0):
+        paused = controller.pause_for_fw_update(timeout=4.0)
+        if not paused:
             emit("ERROR: Serial thread did not release port in time.")
             return False
 
@@ -1412,7 +1649,7 @@ def run_feather_fw_update(controller: LoggerController, emit) -> bool:
             str(bin_path),
             "-R",
         ]
-        emit("Running: " + " ".join(cmd))
+        emit("Flashing: " + " ".join(cmd))
         res = subprocess.run(
             cmd,
             capture_output=True,
@@ -1426,9 +1663,9 @@ def run_feather_fw_update(controller: LoggerController, emit) -> bool:
             emit(res.stderr.strip())
 
         if res.returncode == 0:
-            emit("SUCCESS: Feather flashed and rebooted.")
+            emit("SUCCESS: Feather M4 flashed and rebooted.")
             ok = True
-            time.sleep(1.5)
+            time.sleep(1.5)  # Allow USB CDC to re-enumerate cleanly
         else:
             emit(f"FAILED: bossac exited with code {res.returncode}.")
     except subprocess.TimeoutExpired:
@@ -1436,11 +1673,22 @@ def run_feather_fw_update(controller: LoggerController, emit) -> bool:
     except Exception as exc:
         emit(f"FAILED: {exc}")
     finally:
-        if tmp_dir:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        # --- Step 4: Always reset UART connection and send LOG_ON ---
         controller.log_sys_event(f"cmd=SW_UPDATE;state={'OK' if ok else 'FAIL'};file={bin_path.name}")
         controller.state.reset_after_fw_update()
         controller.resume_after_fw_update()
+
+        if paused and not is_stopping():
+            emit("Resetting UART connection and sending LOG_ON...")
+            new_port = controller.wait_for_uart_reconnect(gen_before, timeout_sec=UART_RECONNECT_WAIT_SEC)
+            if new_port:
+                emit(f"UART reconnected on {new_port} — sent LOG_ON and VIEW:{controller.get_active_view()}.")
+                if controller.wait_for_uart_ack(timeout_sec=UART_ACK_WAIT_SEC):
+                    emit("CONFIRMED: Feather acknowledged LOG_ON (uart=1).")
+                else:
+                    emit("Note: LOG_ON sent (awaiting STAT/SYS uart=1 acknowledgement).")
+            else:
+                emit("WARN: Timed out waiting for Feather UART to reconnect; background loop will keep retrying.")
 
     return ok
 
@@ -1458,6 +1706,7 @@ def build_and_run_gui(controller: LoggerController, state: TelemetryState, fulls
     root.minsize(WINDOW_WIDTH, WINDOW_HEIGHT)
     root.configure(bg=BG_MAIN)
     if fullscreen:
+        root.update_idletasks()
         root.attributes("-fullscreen", True)
 
     def on_crash_callback(exc_type, exc_value, exc_tb) -> None:
@@ -1549,23 +1798,29 @@ def build_and_run_gui(controller: LoggerController, state: TelemetryState, fulls
         if shutdown_requested.is_set() or controller.fw_update_active.is_set():
             return
 
+        modal_w, modal_h = 600, 350
         modal = tk.Toplevel(root)
-        modal.title("Feather M4 SW Update")
-        modal.geometry("560x320")
+        modal.title("Yukon SW Update")
+        root.update_idletasks()
+        pos_x = root.winfo_rootx() + max(0, (root.winfo_width() - modal_w) // 2)
+        pos_y = root.winfo_rooty() + max(0, (root.winfo_height() - modal_h) // 2)
+        modal.geometry(f"{modal_w}x{modal_h}+{pos_x}+{pos_y}")
         modal.configure(bg=BG_CARD)
         modal.transient(root)
+        modal.lift()
         modal.grab_set()
+        modal.focus_force()
 
         tk.Label(
             modal,
-            text=f"Flash Feather M4 from {DESKTOP_DIR / FW_BIN_NAME} (or {FW_HEX_NAME})",
-            bg=BG_CARD, fg=FG_TEXT, font=("DejaVu Sans", 10, "bold"),
-            anchor="w", wraplength=530,
+            text=f"GitHub curl -> {DESKTOP_DIR} ({LOGGER_SCRIPT_NAME} + {FW_BIN_NAME}) -> Flash Feather",
+            bg=BG_CARD, fg=FG_TEXT, font=("DejaVu Sans", 9, "bold"),
+            anchor="w", wraplength=570,
         ).pack(fill="x", padx=12, pady=(10, 4))
 
         out_box = tk.Text(
             modal, bg=BG_WELL, fg=FG_TEXT, font=("DejaVu Sans Mono", 8),
-            relief="flat", height=12, state="disabled",
+            relief="flat", height=14, state="disabled",
         )
         out_box.pack(fill="both", expand=True, padx=12, pady=6)
 
@@ -1580,8 +1835,11 @@ def build_and_run_gui(controller: LoggerController, state: TelemetryState, fulls
             out_box.see("end")
             out_box.config(state="disabled")
 
-        append_line("Ready. Ensure only YukonFeather is plugged in (or TARGET_SERIAL_NUMBER is set).")
-        append_line("Click 'Flash Now' to send LOG_OFF, reset into bootloader, and run bossac.")
+        append_line("Ready. If Wi-Fi/network is connected, curl will download latest:")
+        append_line(f"  - {LOGGER_UPDATE_URL}")
+        append_line(f"  - {FW_BIN_URL}")
+        append_line("Then flash Feather M4 (.bin), reset UART, and send LOG_ON.")
+        append_line("Ensure only YukonFeather is plugged in (or TARGET_SERIAL_NUMBER is set).")
 
         def poll_queue() -> None:
             try:
@@ -1601,7 +1859,7 @@ def build_and_run_gui(controller: LoggerController, state: TelemetryState, fulls
             if modal.winfo_exists():
                 modal.after(100, poll_queue)
 
-        def start_flash() -> None:
+        def start_update() -> None:
             if shutdown_requested.is_set():
                 append_line("Shutdown requested — update blocked.")
                 return
@@ -1609,7 +1867,7 @@ def build_and_run_gui(controller: LoggerController, state: TelemetryState, fulls
             btn_fw_update.config(state="disabled")
             btn_flash.config(state="disabled")
             btn_close.config(state="disabled")
-            append_line("\n--- Starting Firmware Update ---")
+            append_line("\n--- Starting Update ---")
 
             def worker() -> None:
                 try:
@@ -1628,8 +1886,8 @@ def build_and_run_gui(controller: LoggerController, state: TelemetryState, fulls
         modal.protocol("WM_DELETE_WINDOW", close_modal)
 
         btn_flash = tk.Button(
-            btn_row, text="Flash Now", bg=ACCENT_BLUE, fg="#081018",
-            font=("DejaVu Sans", 9, "bold"), relief="flat", padx=16, pady=6, command=start_flash,
+            btn_row, text="Update & Flash", bg=ACCENT_BLUE, fg="#081018",
+            font=("DejaVu Sans", 9, "bold"), relief="flat", padx=16, pady=6, command=start_update,
         )
         btn_flash.pack(side="left")
 
@@ -1741,7 +1999,6 @@ def build_and_run_gui(controller: LoggerController, state: TelemetryState, fulls
     tk.Label(b_lock, text="SW-CAN Only", bg=BG_CARD, fg=FG_MUTED, font=("DejaVu Sans", 12, "bold")).pack(pady=(6, 0))
     tk.Label(b_lock, text="Not on HS-CAN bus", bg=BG_CARD, fg=FG_DIM, font=("DejaVu Sans", 8)).pack(pady=(2, 4))
 
-    # Row 2: Aligned live/stale signal grid
     c_other, b_other = make_card(tab_dec, "CORRELATED, HANDSHAKE & BENCH CAN FRAMES (● LIVE / ○ STALE)", BORDER_SUBTLE)
     c_other.grid(row=2, column=0, columnspan=4, sticky="nsew", padx=3, pady=3)
     b_other.columnconfigure(0, weight=1, uniform="og")
@@ -1850,7 +2107,6 @@ def build_and_run_gui(controller: LoggerController, state: TelemetryState, fulls
     acc_cv.create_text(acc_cx + 12, acc_cy - acc_r + 10, text="+Y", fill=FG_MUTED, font=("DejaVu Sans Mono", 7))
     acc_cv.create_text(acc_cx, acc_cy + acc_r - 10, text="±2g", fill=FG_DIM, font=("DejaVu Sans Mono", 7))
     acc_dot = acc_cv.create_oval(acc_cx - 8, acc_cy - 8, acc_cx + 8, acc_cy + 8, fill=ACCENT_CYAN, outline="white")
-    # Vertical Z-axis bar on right side of accel canvas
     acc_cv.create_rectangle(204, 24, 218, 188, fill=BG_BAR, outline="")
     acc_cv.create_line(201, 106, 221, 106, fill=FG_MUTED)
     acc_cv.create_text(211, 14, text="Z", fill=FG_MUTED, font=("DejaVu Sans Mono", 7, "bold"))
@@ -2354,13 +2610,13 @@ def build_and_run_gui(controller: LoggerController, state: TelemetryState, fulls
                 if ina_online:
                     lbl_ina_stats.config(
                         text=(
-                            f"Shunt mV : {ina_shunt:.3f}\n" if ina_shunt is not None else "Shunt mV : —\n"
+                            (f"Shunt mV : {ina_shunt:.3f}\n" if ina_shunt is not None else "Shunt mV : —\n")
+                            + (f"Current  : {ina_curr:+.3f} A\n" if ina_curr is not None else "Current  : —\n")
+                            + (f"Power    : {ina_pow:.3f} W\n" if ina_pow is not None else "Power    : —\n")
+                            + (f"Energy   : {ina_en:.2f} J\n" if ina_en is not None else "Energy   : —\n")
+                            + (f"Die Temp : {ina_die:.1f} °C\n" if ina_die is not None else "Die Temp : —\n")
+                            + f"ALERT D9 : {'ACTIVE!' if ina_alrt else 'Clear'}"
                         )
-                        + (f"Current  : {ina_curr:+.3f} A\n" if ina_curr is not None else "Current  : —\n")
-                        + (f"Power    : {ina_pow:.3f} W\n" if ina_pow is not None else "Power    : —\n")
-                        + (f"Energy   : {ina_en:.2f} J\n" if ina_en is not None else "Energy   : —\n")
-                        + (f"Die Temp : {ina_die:.1f} °C\n" if ina_die is not None else "Die Temp : —\n")
-                        + f"ALERT D9 : {'ACTIVE!' if ina_alrt else 'Clear'}"
                     )
                 else:
                     lbl_ina_stats.config(text="INA228 OFFLINE / waiting…")
@@ -2537,7 +2793,8 @@ def build_and_run_gui(controller: LoggerController, state: TelemetryState, fulls
 def main() -> int:
     parser = argparse.ArgumentParser(description="YukonFeather UART/SCD-30 logger & 7\" HUD")
     parser.add_argument("--no-gui", action="store_true", help="Run headless without Tkinter dashboard")
-    parser.add_argument("--fullscreen", action="store_true", help="Start dashboard fullscreen")
+    parser.add_argument("--windowed", action="store_true", help="Start dashboard in a window instead of fullscreen")
+    parser.add_argument("--fullscreen", action="store_true", help=argparse.SUPPRESS)  # Backwards compatibility
     args = parser.parse_args()
 
     signal.signal(signal.SIGTERM, handle_os_signal)
@@ -2581,14 +2838,20 @@ def main() -> int:
         log.warning("No DISPLAY/WAYLAND_DISPLAY detected; running headless (--no-gui).")
         use_gui = False
 
+    start_fullscreen = not args.windowed
     initial_view = "DECODED" if use_gui else "HEADLESS"
-    log.info("Logger ready. Desktop=%s, InitialView=%s.", DESKTOP_DIR, initial_view)
+    log.info(
+        "Logger ready. Desktop=%s, InitialView=%s, Fullscreen=%s.",
+        DESKTOP_DIR,
+        initial_view,
+        start_fullscreen if use_gui else False,
+    )
 
     exit_code = 0
     try:
         controller.start(initial_view=initial_view)
         if use_gui:
-            build_and_run_gui(controller, state, fullscreen=args.fullscreen)
+            build_and_run_gui(controller, state, fullscreen=start_fullscreen)
         else:
             while not is_stopping():
                 time.sleep(0.2)
