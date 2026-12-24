@@ -6,7 +6,7 @@ Python/YukonFeather version pill), 7-tab ttk Notebook including Version tab
 with boot-time module compatibility matrix, active-tab-only TelemetryState
 snapshot collection, cached widget updates, and RPi 3-tuned refresh loop.
 
-Version: V0.1.1.2
+Version: V0.1.1.3
 """
 
 from __future__ import annotations
@@ -53,14 +53,17 @@ from telemetry_state import TelemetryState
 from utils import (
     check_module_versions,
     crash_requested,
+    is_os_shutdown_requested,
     is_stopping,
     log_version_report,
-    shutdown_requested,
+    request_os_shutdown,
+    restart_requested,
     stop_requested,
+    ui_stop_requested,
 )
 
-__version__ = "0.1.1.2"
-VERSION_TAG = "V0.1.1.2"
+__version__ = "0.1.1.3"
+VERSION_TAG = "V0.1.1.3"
 
 log = logging.getLogger("feather_logger")
 
@@ -355,7 +358,14 @@ def build_and_run_gui(
     root.configure(bg=BG_MAIN)
     if fullscreen:
         root.update_idletasks()
-        root.attributes("-fullscreen", True)
+        sw = max(WINDOW_WIDTH, root.winfo_screenwidth())
+        sh = max(WINDOW_HEIGHT, root.winfo_screenheight())
+        # Explicit geometry fills the display cleanly even under bare xinit (no WM)
+        root.geometry(f"{sw}x{sh}+0+0")
+        try:
+            root.attributes("-fullscreen", True)
+        except tk.TclError:
+            pass
 
     def on_crash_callback(exc_type, exc_value, exc_tb) -> None:
         log.error(
@@ -373,19 +383,62 @@ def build_and_run_gui(
     root.report_callback_exception = on_crash_callback
 
     def on_close() -> None:
-        if controller.fw_update_active.is_set() and not shutdown_requested.is_set():
+        if controller.fw_update_active.is_set() and not is_os_shutdown_requested():
             log.warning("Ignoring close request while firmware update is in progress.")
             return
-        log.info("GUI close requested — sending LOG_OFF.")
-        stop_requested.set()
+        if not is_os_shutdown_requested():
+            log.info("GUI close requested — sending LOG_OFF.")
+            ui_stop_requested.set()
+            stop_requested.set()
         try:
             root.destroy()
         except tk.TclError:
             pass
 
+    def on_restart() -> None:
+        if controller.fw_update_active.is_set():
+            log.warning("Ignoring restart request while firmware update is in progress.")
+            return
+        log.info("GUI restart requested — exiting cleanly for systemd auto-restart.")
+        restart_requested.set()
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+    def on_shutdown() -> None:
+        if controller.fw_update_active.is_set():
+            log.warning("Ignoring shutdown request while firmware update is in progress.")
+            return
+        log.warning("UI Shutdown confirmed — sending LOG_OFF + SHUTDOWN and halting Pi.")
+        request_os_shutdown("ui")
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+    def set_fullscreen(enabled: bool) -> None:
+        if enabled:
+            sw = max(WINDOW_WIDTH, root.winfo_screenwidth())
+            sh = max(WINDOW_HEIGHT, root.winfo_screenheight())
+            root.geometry(f"{sw}x{sh}+0+0")
+        else:
+            root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}+0+0")
+        try:
+            root.attributes("-fullscreen", enabled)
+        except tk.TclError:
+            pass
+
+    def toggle_fullscreen(_event=None) -> None:
+        try:
+            cur_fs = bool(root.attributes("-fullscreen"))
+        except tk.TclError:
+            cur_fs = False
+        set_fullscreen(not cur_fs)
+
     root.protocol("WM_DELETE_WINDOW", on_close)
-    root.bind("<F11>", lambda _e: root.attributes("-fullscreen", not root.attributes("-fullscreen")))
-    root.bind("<Escape>", lambda _e: root.attributes("-fullscreen", False))
+    root.bind("<F11>", toggle_fullscreen)
+    root.bind("<Escape>", lambda _e: set_fullscreen(False))
 
     apply_hud_style(root)
 
@@ -419,7 +472,7 @@ def build_and_run_gui(
         topbar, text="SW Update", bg="#263547", fg=ACCENT_CYAN,
         activebackground="#364B63", font=("DejaVu Sans", 8, "bold"),
         relief="flat", padx=6, pady=4,
-        command=lambda: open_sw_update_dialog(root, controller, btn_fw_update),
+        command=lambda: open_sw_update_dialog(root, controller, btn_fw_update, on_shutdown=on_shutdown, on_restart=on_restart),
     )
     btn_fw_update.pack(side="right", padx=2, pady=5)
 

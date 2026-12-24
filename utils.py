@@ -6,7 +6,7 @@ USB-first / Desktop-fallback log directory resolver, CSV/key-value parsing,
 timestamp formatting, dew point fallback math, and boot-time AST-based module
 version compatibility checking.
 
-Version: V0.1.1.2
+Version: V0.1.1.3
 """
 
 from __future__ import annotations
@@ -42,8 +42,8 @@ from config import (
     UTC_RE,
 )
 
-__version__ = "0.1.1.2"
-VERSION_TAG = "V0.1.1.2"
+__version__ = "0.1.1.3"
+VERSION_TAG = "V0.1.1.3"
 
 log = logging.getLogger("feather_logger")
 
@@ -52,13 +52,34 @@ _VERSION_RE = re.compile(r"^[Vv]?(\d+(?:\.\d+)*)$")
 # ---------------------------------------------------------------------------
 # Global Runtime Lifecycle Events
 # ---------------------------------------------------------------------------
-shutdown_requested = threading.Event()  # From Sleepy Pi 2 BCM 24 HIGH
-stop_requested = threading.Event()      # Clean exit without OS halt
-crash_requested = threading.Event()     # Fatal exception cleanup
+shutdown_requested = threading.Event()     # OS halt requested (Sleepy Pi 2 BCM 24 HIGH or UI)
+ui_shutdown_requested = threading.Event()  # OS halt specifically confirmed from HUD
+restart_requested = threading.Event()      # Clean exit expecting systemd Restart=always
+ui_stop_requested = threading.Event()      # Explicit HUD STOP button / window close
+stop_requested = threading.Event()         # Clean exit without OS halt (e.g. SIGTERM)
+crash_requested = threading.Event()        # Fatal exception cleanup
+
+
+def request_os_shutdown(source: str = "ui") -> None:
+    """Marks an OS shutdown request from either the HUD ('ui') or Sleepy Pi 2."""
+    if source == "ui":
+        ui_shutdown_requested.set()
+    shutdown_requested.set()
+
+
+def is_os_shutdown_requested() -> bool:
+    return shutdown_requested.is_set() or ui_shutdown_requested.is_set()
 
 
 def is_stopping() -> bool:
-    return shutdown_requested.is_set() or stop_requested.is_set() or crash_requested.is_set()
+    return (
+        shutdown_requested.is_set()
+        or ui_shutdown_requested.is_set()
+        or restart_requested.is_set()
+        or ui_stop_requested.is_set()
+        or stop_requested.is_set()
+        or crash_requested.is_set()
+    )
 
 
 def handle_os_signal(signum, _frame) -> None:

@@ -9,14 +9,14 @@ Logs are saved to any writable attached USB stick if found, falling back to
 ~/Desktop if no USB stick is available or if a USB write error occurs.
 
 Runs an AST-based module version compatibility check on boot against this file's
-3-part base version (e.g. 0.1.1.2 -> base 0.1.1, allowing 0.1.1 and 0.1.1.x).
+3-part base version (e.g. 0.1.1.3 -> base 0.1.1, allowing 0.1.1 and 0.1.1.x).
 
 Keep all sibling modules in the same directory as this file:
   config.py, utils.py, hardware_io.py, telemetry_state.py,
   logger_controller.py, fw_updater.py, hud_widgets.py, hud_gui.py,
   hud_tab_decoded.py, hud_tab_sensors.py, hud_tab_logs.py
 
-Version: V0.1.1.2
+Version: V0.1.1.3
 """
 
 from __future__ import annotations
@@ -39,7 +39,13 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from config import APP_NAME, DESKTOP_DIR, EXPECTED_MODULES
+from config import (
+    APP_NAME,
+    DESKTOP_DIR,
+    EXIT_CODE_NO_RESTART,
+    EXPECTED_MODULES,
+    STOP_PREVENT_SYSTEMD_RESTART,
+)
 from hardware_io import SleepyPiGPIO
 from logger_controller import LoggerController
 from telemetry_state import TelemetryState
@@ -47,14 +53,17 @@ from utils import (
     check_module_versions,
     crash_requested,
     handle_os_signal,
+    is_os_shutdown_requested,
     is_stopping,
     log_version_report,
-    shutdown_requested,
+    restart_requested,
     stop_requested,
+    ui_shutdown_requested,
+    ui_stop_requested,
 )
 
-__version__ = "0.1.1.2"
-VERSION_TAG = "V0.1.1.2"
+__version__ = "0.1.1.3"
+VERSION_TAG = "V0.1.1.3"
 
 log = logging.getLogger("feather_logger")
 
@@ -154,22 +163,47 @@ def main() -> int:
         crash_requested.set()
         exit_code = 1
     finally:
-        controller.stop(reason="crash" if crash_requested.is_set() else "exit")
+        os_shutdown = is_os_shutdown_requested()
+        if os_shutdown:
+            stop_reason = "ui_shutdown" if ui_shutdown_requested.is_set() else "sleepy_pi_shutdown"
+        elif crash_requested.is_set():
+            stop_reason = "crash"
+            if exit_code == 0:
+                exit_code = 1
+        elif restart_requested.is_set():
+            stop_reason = "restart"
+        elif ui_stop_requested.is_set():
+            stop_reason = "ui_stop"
+        else:
+            stop_reason = "exit"
 
-        if shutdown_requested.is_set():
+        controller.stop(reason=stop_reason, send_shutdown=os_shutdown)
+
+        if os_shutdown:
             shutdown_bin = shutil.which("shutdown") or "/sbin/shutdown"
             cmd = [shutdown_bin, "-h", "now"] if os.geteuid() == 0 else ["sudo", shutdown_bin, "-h", "now"]
-            log.warning("Executing safe shutdown: %s", " ".join(cmd))
+            log.warning("Executing safe shutdown (%s): %s", stop_reason, " ".join(cmd))
             try:
                 subprocess.run(cmd, check=True)
                 while not stop_requested.is_set():
                     time.sleep(0.5)
             except Exception as exc:
                 log.error("Shutdown command failed: %s", exc)
+                exit_code = 1
+        elif restart_requested.is_set():
+            exit_code = 0
+            log.info("Logger exiting cleanly (code 0) for systemd auto-restart.")
+        elif ui_stop_requested.is_set() and STOP_PREVENT_SYSTEMD_RESTART and not crash_requested.is_set():
+            exit_code = EXIT_CODE_NO_RESTART
+            log.info(
+                "Logger stopped by user (exit code %d; stays stopped if RestartPreventExitStatus=%d is set).",
+                exit_code,
+                EXIT_CODE_NO_RESTART,
+            )
         else:
-            log.info("Logger exited cleanly without shutting down the Pi.")
+            log.info("Logger exited cleanly without shutting down the Pi (exit code %d).", exit_code)
 
-        sleepy_pi.stop(shutting_down=shutdown_requested.is_set())
+        sleepy_pi.stop(shutting_down=os_shutdown)
 
     return exit_code
 

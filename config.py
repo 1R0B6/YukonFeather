@@ -5,7 +5,7 @@ Shared configuration constants, GPIO pin assignments, OTA URLs, sensor bounds,
 USB-first CSV logging settings, CSV schema, module manifest, and 7" (800x480)
 HUD theme settings for Yukon Data Logger.
 
-Version: V0.1.1.2
+Version: V0.1.1.3
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # Version Information
 # ---------------------------------------------------------------------------
-__version__ = "0.1.1.2"
-VERSION_TAG = "V0.1.1.2"
+__version__ = "0.1.1.3"
+VERSION_TAG = "V0.1.1.3"
 BASE_VERSION = "0.1.1"
 APP_NAME = "Yukon Data Logger"
 
@@ -60,6 +60,14 @@ SHUTDOWN_PULL_DOWN = True           # Prevents floating false triggers if discon
 SHUTDOWN_POLL_SEC = 0.25            # Poll interval
 SHUTDOWN_CONFIRM_SAMPLES = 2        # Consecutive HIGH reads (~0.25-0.5 s) before halting
 KEEP_HANDSHAKE_HIGH_ON_EXIT = True  # Avoid dropping BCM 25 on non-shutdown desktop exits
+
+# Systemd auto-restart & Feather shutdown command settings
+# Pair EXIT_CODE_NO_RESTART with `RestartPreventExitStatus=42` in feather-logger.service
+# if you want the HUD STOP button to stay stopped while crashes/restarts auto-relaunch.
+EXIT_CODE_NO_RESTART = 42
+STOP_PREVENT_SYSTEMD_RESTART = True
+FEATHER_SHUTDOWN_CMD = "SHUTDOWN"   # Sent immediately after LOG_OFF on OS shutdown
+FEATHER_SHUTDOWN_WAIT_SEC = 0.15    # Settle delay after flushing SHUTDOWN before close
 
 # ---------------------------------------------------------------------------
 # Feather M4 USB UART

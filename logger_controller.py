@@ -3,14 +3,14 @@
 logger_controller.py
 Background session controller managing Feather M4 USB UART streaming
 (chunked reads + batched CSV writes/throttled fsync for RPi 3),
-LOG_ON/LOG_OFF/VIEW command handshaking, YukonFeather FW version capture,
+LOG_ON/LOG_OFF/SHUTDOWN/VIEW command handshaking, YukonFeather FW version capture,
 USB-first CSV logging with automatic ~/Desktop fallback & failover,
 GPS-based renaming, and safe pause/resume coordination for FW updates.
 
 No I2C bus access is performed here; SCD-30 data arrives over UART from
 YukonFeather.ino and is logged/dispatched like all other telemetry rows.
 
-Version: V0.1.1.2
+Version: V0.1.1.3
 """
 
 from __future__ import annotations
@@ -34,6 +34,8 @@ from config import (
     CSV_HEADER,
     DESKTOP_DIR,
     FEATHER_FW_VERSION_KEYS,
+    FEATHER_SHUTDOWN_CMD,
+    FEATHER_SHUTDOWN_WAIT_SEC,
     FLUSH_INTERVAL_SEC,
     FSYNC_INTERVAL_SEC,
     MAX_SERIAL_LINE_BYTES,
@@ -53,16 +55,18 @@ from utils import (
     chown_for_sudo_user,
     crash_requested,
     format_log_stamp,
+    is_os_shutdown_requested,
     is_stopping,
     parse_kv_note,
     resolve_log_dir,
     sleep_interruptible,
     stop_requested,
+    ui_shutdown_requested,
     unique_path,
 )
 
-__version__ = "0.1.1.2"
-VERSION_TAG = "V0.1.1.2"
+__version__ = "0.1.1.3"
+VERSION_TAG = "V0.1.1.3"
 
 log = logging.getLogger("feather_logger")
 
@@ -91,6 +95,8 @@ class LoggerController:
         self.last_gps_dt: Optional[datetime] = None
         self.gps_renamed = False
         self.log_off_sent = False
+        self.shutdown_cmd_sent = False
+        self._shutdown_event_logged = False
 
         # Captured YukonFeather firmware version (works independently of telemetry_state.py)
         self._fw_ver_lock = threading.Lock()
@@ -428,18 +434,40 @@ class LoggerController:
                 log.warning("Failed sending %r: %s", cmd, exc)
                 return False
 
+    def _send_log_off_unlocked(self, reason: str) -> None:
+        if self.log_off_sent or self.ser is None or not self.ser.is_open:
+            return
+        try:
+            self.ser.write(b"LOG_OFF\n")
+            self.ser.flush()
+            time.sleep(0.08)
+            self.log_off_sent = True
+            log.info("Sent LOG_OFF to Feather (%s).", reason)
+        except (serial.SerialException, OSError) as exc:
+            log.warning("Could not send LOG_OFF (%s): %s", reason, exc)
+
     def send_log_off_safe(self, reason: str) -> None:
         with self.ser_lock:
-            if self.log_off_sent or self.ser is None or not self.ser.is_open:
+            self._send_log_off_unlocked(reason)
+
+    def send_shutdown_safe(self, reason: str) -> None:
+        """Sends LOG_OFF (if not already sent) followed immediately by SHUTDOWN command."""
+        payload = (FEATHER_SHUTDOWN_CMD.strip() + "\n").encode("ascii", errors="ignore")
+        with self.ser_lock:
+            if self.ser is None or not self.ser.is_open:
+                return
+            # Always transmit LOG_OFF before SHUTDOWN
+            self._send_log_off_unlocked(reason)
+            if self.shutdown_cmd_sent:
                 return
             try:
-                self.ser.write(b"LOG_OFF\n")
+                self.ser.write(payload)
                 self.ser.flush()
-                time.sleep(0.08)
-                self.log_off_sent = True
-                log.info("Sent LOG_OFF to Feather (%s).", reason)
+                time.sleep(FEATHER_SHUTDOWN_WAIT_SEC)
+                self.shutdown_cmd_sent = True
+                log.info("Sent %s to Feather (%s).", FEATHER_SHUTDOWN_CMD, reason)
             except (serial.SerialException, OSError) as exc:
-                log.warning("Could not send LOG_OFF (%s): %s", reason, exc)
+                log.warning("Could not send %s (%s): %s", FEATHER_SHUTDOWN_CMD, reason, exc)
 
     def close_serial_safe(self) -> None:
         with self.ser_lock:
@@ -462,16 +490,32 @@ class LoggerController:
         )
         self.serial_thread.start()
 
-    def stop(self, reason: str = "shutdown", join_timeout: float = 2.0) -> None:
+    def stop(
+        self,
+        reason: str = "shutdown",
+        join_timeout: float = 2.0,
+        send_shutdown: bool = False,
+    ) -> None:
+        should_shutdown = send_shutdown or is_os_shutdown_requested()
         with self.state.lock:
-            self.state.conn_status = "STOPPING"
+            self.state.conn_status = "SHUTDOWN" if should_shutdown else "STOPPING"
         if self.fw_update_active.is_set():
             log.warning("Stop requested while firmware update is active!")
-        self.send_log_off_safe(reason)
+        if should_shutdown:
+            # Send LOG_OFF + SHUTDOWN before joining so the serial port is still open
+            self.send_shutdown_safe(reason)
+        else:
+            self.send_log_off_safe(reason)
         cur = threading.current_thread()
         if self.serial_thread is not None and self.serial_thread.is_alive() and cur is not self.serial_thread:
             self.serial_thread.join(timeout=join_timeout)
-        self.send_log_off_safe(reason)
+        if should_shutdown:
+            self.send_shutdown_safe(reason)
+            if not self._shutdown_event_logged:
+                self._shutdown_event_logged = True
+                self.log_sys_event(f"cmd=OS_SHUTDOWN;src={reason}", force_fsync=True)
+        else:
+            self.send_log_off_safe(reason)
         self.close_serial_safe()
         self.finalize_csv()
 
@@ -523,6 +567,7 @@ class LoggerController:
                     with self.ser_lock:
                         self.ser = ser
                         self.log_off_sent = False
+                        self.shutdown_cmd_sent = False
                         self.last_connected_port = port_name
 
                     with self.state.lock:
@@ -653,10 +698,14 @@ class LoggerController:
                         self.close_serial_safe()
                         sleep_interruptible(RECONNECT_DELAY_SEC, self.fw_pause_requested)
                 finally:
-                    if is_stopping() or self.fw_pause_requested.is_set():
-                        self.send_log_off_safe(
-                            "fw_update" if self.fw_pause_requested.is_set() else "worker_exit"
-                        )
+                    if self.fw_pause_requested.is_set() and not is_os_shutdown_requested():
+                        self.send_log_off_safe("fw_update")
+                    elif is_stopping():
+                        if is_os_shutdown_requested():
+                            sd_reason = "ui_shutdown" if ui_shutdown_requested.is_set() else "sleepy_pi_shutdown"
+                            self.send_shutdown_safe(sd_reason)
+                        else:
+                            self.send_log_off_safe("worker_exit")
                     self.close_serial_safe()
 
         except BaseException:

@@ -5,7 +5,7 @@ OTA software download (curl from raw GitHub URLs), Python/.bin validation,
 1200-baud bootloader reset, bossac flashing for Feather M4 CAN (ATSAME51J19A),
 and post-flash UART reconnection/acknowledgement workflow.
 
-Version: V0.1.1
+Version: V0.1.1.3
 """
 
 from __future__ import annotations
@@ -48,13 +48,13 @@ from config import (
     UART_RECONNECT_WAIT_SEC,
 )
 from hardware_io import find_adafruit_port_info
-from utils import chown_for_sudo_user, is_stopping, shutdown_requested
+from utils import chown_for_sudo_user, is_os_shutdown_requested, is_stopping
 
 if TYPE_CHECKING:
     from logger_controller import LoggerController
 
-__version__ = "0.1.1"
-VERSION_TAG = "V0.1.1"
+__version__ = "0.1.1.3"
+VERSION_TAG = "V0.1.1.3"
 
 
 def touch_1200_baud_reset(port_name: str) -> None:
@@ -260,7 +260,11 @@ def curl_download_file(
                 pass
 
 
-def run_feather_fw_update(controller: LoggerController, emit: Callable[[str], None]) -> bool:
+def run_feather_fw_update(
+    controller: LoggerController,
+    emit: Callable[[str], None],
+    result_info: Optional[dict] = None,
+) -> bool:
     """
     Runs in a worker thread:
       1. If connected to Wi-Fi/network, uses curl to download feather_logger.py and
@@ -269,8 +273,12 @@ def run_feather_fw_update(controller: LoggerController, emit: Callable[[str], No
       3. Triggers 1200-baud bootloader reset and flashes YukonFeather.bin via bossac.
       4. Resets UART connection, sends LOG_ON + active VIEW, and waits for ack.
     """
-    if shutdown_requested.is_set():
-        emit("ABORTED: Sleepy Pi 2 shutdown is active.")
+    if result_info is not None:
+        result_info.setdefault("py_updated", False)
+        result_info.setdefault("fw_flashed", False)
+
+    if is_os_shutdown_requested():
+        emit("ABORTED: System shutdown is active.")
         return False
 
     bin_path = DESKTOP_DIR / FW_BIN_NAME
@@ -286,8 +294,10 @@ def run_feather_fw_update(controller: LoggerController, emit: Callable[[str], No
             LOGGER_UPDATE_URL, logger_path, validate_python_script, 0o755, emit
         )
         if py_status == "OK":
+            if result_info is not None:
+                result_info["py_updated"] = True
             emit(f"OK: {py_msg}")
-            emit("Note: Updated feather_logger.py will take effect on next restart.")
+            emit("Note: Updated feather_logger.py saved. Tap 'Restart Logger' to reload via systemd.")
         elif py_status == "OFFLINE":
             offline = True
             emit(f"OFFLINE: {py_msg} — skipping GitHub downloads.")
@@ -397,6 +407,8 @@ def run_feather_fw_update(controller: LoggerController, emit: Callable[[str], No
         if res.returncode == 0:
             emit("SUCCESS: Feather M4 flashed and rebooted.")
             ok = True
+            if result_info is not None:
+                result_info["fw_flashed"] = True
             time.sleep(1.5)  # Allow USB CDC to re-enumerate cleanly
         else:
             emit(f"FAILED: bossac exited with code {res.returncode}.")

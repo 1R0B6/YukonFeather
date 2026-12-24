@@ -3,9 +3,9 @@
 hud_widgets.py
 Reusable Tkinter HUD styling helpers, cached widget updaters, card/pill
 factories, persistent (no-delete-all) Canvas chart/bar views tuned for
-Raspberry Pi 3, raw CAN log formatting/filtering, and the SW Update dialog.
+Raspberry Pi 3, raw CAN log formatting/filtering, and the SW Update / System Power dialog.
 
-Version: V0.1.1.1
+Version: V0.1.1.3
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from config import (
     ACCENT_CYAN,
     ACCENT_GREEN,
     ACCENT_MINT,
+    ACCENT_RED,
     ACCENT_YELLOW,
     BG_BAR,
     BG_CARD,
@@ -39,13 +40,13 @@ from config import (
 )
 from fw_updater import run_feather_fw_update
 from telemetry_state import FrameRecord
-from utils import shutdown_requested
+from utils import is_os_shutdown_requested, request_os_shutdown, restart_requested
 
 if TYPE_CHECKING:
     from logger_controller import LoggerController
 
-__version__ = "0.1.1.1"
-VERSION_TAG = "V0.1.1.1"
+__version__ = "0.1.1.3"
+VERSION_TAG = "V0.1.1.3"
 
 
 def apply_hud_style(root) -> None:
@@ -371,19 +372,34 @@ def draw_cabin_chart(cab_chart_cv, co2_vals, rh_vals, w: int, h: int) -> None:
     view.update(co2_vals, rh_vals, w, h)
 
 
-def open_sw_update_dialog(root, controller: LoggerController, btn_fw_update) -> None:
+def _center_geometry(root, width: int, height: int) -> str:
+    """Centers a modal over `root` while clamping cleanly within display bounds."""
+    root.update_idletasks()
+    sw = max(width, root.winfo_screenwidth())
+    sh = max(height, root.winfo_screenheight())
+    rw = root.winfo_width() if root.winfo_width() > 100 else sw
+    rh = root.winfo_height() if root.winfo_height() > 100 else sh
+    pos_x = max(0, min(sw - width, root.winfo_rootx() + (rw - width) // 2))
+    pos_y = max(0, min(sh - height, root.winfo_rooty() + (rh - height) // 2))
+    return f"{width}x{height}+{pos_x}+{pos_y}"
+
+
+def open_sw_update_dialog(
+    root,
+    controller: LoggerController,
+    btn_fw_update,
+    on_shutdown=None,
+    on_restart=None,
+) -> None:
     import tkinter as tk
 
-    if shutdown_requested.is_set() or controller.fw_update_active.is_set():
+    if is_os_shutdown_requested() or controller.fw_update_active.is_set():
         return
 
-    modal_w, modal_h = 600, 350
+    modal_w, modal_h = 680, 430
     modal = tk.Toplevel(root)
-    modal.title("Yukon SW Update")
-    root.update_idletasks()
-    pos_x = root.winfo_rootx() + max(0, (root.winfo_width() - modal_w) // 2)
-    pos_y = root.winfo_rooty() + max(0, (root.winfo_height() - modal_h) // 2)
-    modal.geometry(f"{modal_w}x{modal_h}+{pos_x}+{pos_y}")
+    modal.title("Yukon SW Update & Power")
+    modal.geometry(_center_geometry(root, modal_w, modal_h))
     modal.configure(bg=BG_CARD)
     modal.transient(root)
     modal.lift()
@@ -394,19 +410,44 @@ def open_sw_update_dialog(root, controller: LoggerController, btn_fw_update) -> 
         modal,
         text=f"GitHub curl -> {DESKTOP_DIR} ({LOGGER_SCRIPT_NAME} + {FW_BIN_NAME}) -> Flash Feather",
         bg=BG_CARD, fg=FG_TEXT, font=("DejaVu Sans", 9, "bold"),
-        anchor="w", wraplength=570,
+        anchor="w", wraplength=650,
     ).pack(fill="x", padx=12, pady=(10, 4))
 
     out_box = tk.Text(
         modal, bg=BG_WELL, fg=FG_TEXT, font=("DejaVu Sans Mono", 8),
-        relief="flat", height=14, state="disabled", undo=False, insertontime=0, insertofftime=0,
+        relief="flat", height=11, state="disabled", undo=False, insertontime=0, insertofftime=0,
     )
-    out_box.pack(fill="both", expand=True, padx=12, pady=6)
+    out_box.pack(fill="both", expand=True, padx=12, pady=(4, 6))
 
     btn_row = tk.Frame(modal, bg=BG_CARD)
-    btn_row.pack(fill="x", padx=12, pady=(0, 10))
+    btn_row.pack(fill="x", padx=12, pady=(0, 8))
+
+    # --- System Power / Shutdown Section ---
+    pwr_outer = tk.Frame(
+        modal, bg=BG_CARD_ALT, highlightbackground=BORDER_SUBTLE, highlightthickness=1
+    )
+    pwr_outer.pack(fill="x", padx=12, pady=(0, 12))
+    tk.Frame(pwr_outer, bg=ACCENT_RED, height=2).pack(fill="x", side="top")
+
+    pwr_body = tk.Frame(pwr_outer, bg=BG_CARD_ALT)
+    pwr_body.pack(fill="x", padx=10, pady=8)
+
+    pwr_text = tk.Frame(pwr_body, bg=BG_CARD_ALT)
+    pwr_text.pack(side="left", fill="x", expand=True, padx=(0, 10))
+    tk.Label(
+        pwr_text, text="SYSTEM POWER", bg=BG_CARD_ALT, fg=ACCENT_RED,
+        font=("DejaVu Sans", 8, "bold"), anchor="w",
+    ).pack(fill="x")
+    tk.Label(
+        pwr_text,
+        text="Sends LOG_OFF and SHUTDOWN to Feather M4, finalizes CSV logs, then powers off the Raspberry Pi.",
+        bg=BG_CARD_ALT, fg=FG_MUTED, font=("DejaVu Sans", 8),
+        anchor="w", justify="left", wraplength=470,
+    ).pack(fill="x", pady=(2, 0))
 
     ui_q: queue.Queue[Optional[str]] = queue.Queue()
+    update_result: dict[str, bool] = {"py_updated": False, "fw_flashed": False}
+    confirm_ref: list[Optional[tk.Toplevel]] = [None]
 
     def append_line(text: str) -> None:
         out_box.config(state="normal")
@@ -417,9 +458,17 @@ def open_sw_update_dialog(root, controller: LoggerController, btn_fw_update) -> 
     append_line("Ready. If Wi-Fi/network is connected, curl will download latest:")
     append_line(f"  - {LOGGER_UPDATE_URL}")
     append_line(f"  - {FW_BIN_URL}")
-    append_line("Note: Only feather_logger.py & .bin are downloaded; check Version tab after restart.")
+    append_line("Note: Only feather_logger.py & .bin are downloaded; tap 'Restart Logger' to reload.")
     append_line("Then flash Feather M4 (.bin), reset UART, and send LOG_ON.")
     append_line("Ensure only YukonFeather is plugged in (or TARGET_SERIAL_NUMBER is set).")
+
+    def set_action_buttons(enabled: bool) -> None:
+        st = "normal" if enabled else "disabled"
+        if modal.winfo_exists():
+            btn_flash.config(state=st)
+            btn_restart.config(state=st)
+            btn_close.config(state=st)
+            btn_shutdown.config(state="disabled" if (not enabled or is_os_shutdown_requested()) else "normal")
 
     def poll_queue() -> None:
         try:
@@ -428,9 +477,9 @@ def open_sw_update_dialog(root, controller: LoggerController, btn_fw_update) -> 
                 if item is None:
                     if btn_fw_update.winfo_exists():
                         btn_fw_update.config(state="normal")
-                    if modal.winfo_exists():
-                        btn_flash.config(state="normal")
-                        btn_close.config(state="normal")
+                    set_action_buttons(True)
+                    if modal.winfo_exists() and update_result.get("py_updated"):
+                        btn_restart.config(bg=ACCENT_AMBER, fg="#081018")
                     return
                 if modal.winfo_exists():
                     append_line(item)
@@ -440,24 +489,139 @@ def open_sw_update_dialog(root, controller: LoggerController, btn_fw_update) -> 
             modal.after(100, poll_queue)
 
     def start_update() -> None:
-        if shutdown_requested.is_set():
+        if is_os_shutdown_requested():
             append_line("Shutdown requested — update blocked.")
             return
         controller.fw_update_active.set()
+        update_result["py_updated"] = False
+        update_result["fw_flashed"] = False
+        btn_restart.config(bg="#263547", fg=ACCENT_CYAN)
         btn_fw_update.config(state="disabled")
-        btn_flash.config(state="disabled")
-        btn_close.config(state="disabled")
+        set_action_buttons(False)
         append_line("\n--- Starting Update ---")
 
         def worker() -> None:
             try:
-                run_feather_fw_update(controller, ui_q.put)
+                run_feather_fw_update(controller, ui_q.put, result_info=update_result)
             finally:
                 controller.fw_update_active.clear()
                 ui_q.put(None)
 
         threading.Thread(target=worker, name="fw_update", daemon=True).start()
         modal.after(100, poll_queue)
+
+    def do_restart() -> None:
+        if controller.fw_update_active.is_set():
+            append_line("Restart blocked while firmware update is active.")
+            return
+        if is_os_shutdown_requested():
+            return
+        try:
+            modal.destroy()
+        except tk.TclError:
+            pass
+        if on_restart is not None:
+            on_restart()
+        else:
+            restart_requested.set()
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
+
+    def open_shutdown_confirm() -> None:
+        if controller.fw_update_active.is_set():
+            append_line("Shutdown blocked while firmware update is active.")
+            return
+        if is_os_shutdown_requested():
+            return
+        existing = confirm_ref[0]
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            existing.focus_force()
+            return
+
+        cw, ch = 460, 220
+        cmodal = tk.Toplevel(modal)
+        confirm_ref[0] = cmodal
+        cmodal.title("Confirm Shutdown")
+        cmodal.geometry(_center_geometry(modal, cw, ch))
+        cmodal.configure(bg=BG_CARD)
+        cmodal.transient(modal)
+        cmodal.lift()
+        cmodal.grab_set()
+        cmodal.focus_force()
+
+        tk.Frame(cmodal, bg=ACCENT_RED, height=3).pack(fill="x", side="top")
+        tk.Label(
+            cmodal, text="Confirm Raspberry Pi Shutdown",
+            bg=BG_CARD, fg=ACCENT_RED, font=("DejaVu Sans", 12, "bold"), anchor="w",
+        ).pack(fill="x", padx=16, pady=(14, 6))
+        tk.Label(
+            cmodal,
+            text="This will stop logging, send LOG_OFF and SHUTDOWN to the Feather M4, "
+                 "save & sync the CSV log, and safely shut down the Raspberry Pi.",
+            bg=BG_CARD, fg=FG_TEXT, font=("DejaVu Sans", 9),
+            anchor="w", justify="left", wraplength=428,
+        ).pack(fill="x", padx=16, pady=(0, 6))
+        tk.Label(
+            cmodal,
+            text="Wait until the Pi activity LED stops blinking before removing power.",
+            bg=BG_CARD, fg=FG_MUTED, font=("DejaVu Sans", 8),
+            anchor="w", justify="left", wraplength=428,
+        ).pack(fill="x", padx=16, pady=(0, 12))
+
+        c_btn_row = tk.Frame(cmodal, bg=BG_CARD)
+        c_btn_row.pack(fill="x", side="bottom", padx=16, pady=(0, 14))
+
+        def cancel_confirm() -> None:
+            confirm_ref[0] = None
+            try:
+                cmodal.grab_release()
+                cmodal.destroy()
+            except tk.TclError:
+                pass
+            if modal.winfo_exists():
+                modal.grab_set()
+                modal.focus_force()
+
+        def execute_shutdown() -> None:
+            if controller.fw_update_active.is_set():
+                cancel_confirm()
+                append_line("Shutdown blocked while firmware update is active.")
+                return
+            confirm_ref[0] = None
+            try:
+                cmodal.grab_release()
+                cmodal.destroy()
+            except tk.TclError:
+                pass
+            try:
+                modal.destroy()
+            except tk.TclError:
+                pass
+            if on_shutdown is not None:
+                on_shutdown()
+            else:
+                request_os_shutdown("ui")
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+
+        cmodal.protocol("WM_DELETE_WINDOW", cancel_confirm)
+
+        tk.Button(
+            c_btn_row, text="Cancel", bg="#263547", fg=FG_TEXT,
+            activebackground="#364B63", font=("DejaVu Sans", 9, "bold"),
+            relief="flat", padx=20, pady=8, command=cancel_confirm,
+        ).pack(side="left")
+
+        tk.Button(
+            c_btn_row, text="Confirm Shutdown", bg="#A82428", fg="white",
+            activebackground="#D13438", font=("DejaVu Sans", 9, "bold"),
+            relief="flat", padx=20, pady=8, command=execute_shutdown,
+        ).pack(side="right")
 
     def close_modal() -> None:
         if not controller.fw_update_active.is_set():
@@ -467,12 +631,26 @@ def open_sw_update_dialog(root, controller: LoggerController, btn_fw_update) -> 
 
     btn_flash = tk.Button(
         btn_row, text="Update & Flash", bg=ACCENT_BLUE, fg="#081018",
-        font=("DejaVu Sans", 9, "bold"), relief="flat", padx=16, pady=6, command=start_update,
+        font=("DejaVu Sans", 9, "bold"), relief="flat", padx=16, pady=7, command=start_update,
     )
     btn_flash.pack(side="left")
 
+    btn_restart = tk.Button(
+        btn_row, text="Restart Logger", bg="#263547", fg=ACCENT_CYAN,
+        activebackground="#364B63", font=("DejaVu Sans", 9, "bold"),
+        relief="flat", padx=14, pady=7, command=do_restart,
+    )
+    btn_restart.pack(side="left", padx=(8, 0))
+
     btn_close = tk.Button(
         btn_row, text="Close", bg="#263547", fg=FG_TEXT,
-        font=("DejaVu Sans", 9, "bold"), relief="flat", padx=16, pady=6, command=close_modal,
+        font=("DejaVu Sans", 9, "bold"), relief="flat", padx=16, pady=7, command=close_modal,
     )
     btn_close.pack(side="right")
+
+    btn_shutdown = tk.Button(
+        pwr_body, text="Shutdown Pi", bg="#A82428", fg="white",
+        activebackground="#D13438", font=("DejaVu Sans", 9, "bold"),
+        relief="flat", padx=16, pady=8, command=open_shutdown_confirm,
+    )
+    btn_shutdown.pack(side="right")
