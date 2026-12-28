@@ -3,11 +3,11 @@
 hud_gui.py
 7" (800x480) HUD window shell: compact persistent top status bar (with USB/Desktop
 log indicator and clickable Python/YukonFeather version pill), 5-tab ttk Notebook
-backed by consolidated hud_tabs.py (with unified Adafruit SensorsTab),
-active-tab-only TelemetryState snapshot collection, cached widget updates,
-and RPi 3-tuned refresh loop.
+backed by consolidated hud_tabs.py (with unified Adafruit Sensors + GPS tab and
+dedicated INT/0x3Fx tab), active-tab-only TelemetryState snapshot collection,
+cached widget updates, and RPi 3-tuned refresh loop.
 
-Version: V0.1.2.1
+Version: V0.1.2.2
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from config import (
 )
 from hud_tabs import (
     DecodedTab,
-    GpsIntTab,
+    FuelIntTab,
     RawCanTab,
     SensorsTab,
     VersionTab,
@@ -63,8 +63,8 @@ from utils import (
     ui_stop_requested,
 )
 
-__version__ = "0.1.2.1"
-VERSION_TAG = "V0.1.2.1"
+__version__ = "0.1.2.2"
+VERSION_TAG = "V0.1.2.2"
 
 log = logging.getLogger("feather_logger")
 
@@ -132,7 +132,7 @@ def _snapshot_state(
                 "gps_mph": state.gps_mph,
                 "gps_utc": state.gps_utc,
             })
-        elif active_idx == 1:  # SensorsTab (SCD-30 + INA228 + LSM6DSOX + LIS3MDL)
+        elif active_idx == 1:  # SensorsTab (SCD-30 + INA228 + LSM6DSOX + LIS3MDL + GPS)
             snap.update({
                 "scd_seq": state.scd_seq,
                 "scd_err": state.scd_err_count,
@@ -165,12 +165,6 @@ def _snapshot_state(
                 "mz": state.mz,
                 "hdg": state.hdg_deg,
                 "mag_st": state.mag_st,
-            })
-        elif active_idx == 2:  # GpsIntTab
-            int_seq = state.int_seq
-            snap.update({
-                "last_stat_sweep": state.last_stat_sweep,
-                "cands_3fx": {k: list(v) for k, v in state.fuel_candidates_3fx.items()},
                 "gps_q": state.gps_q,
                 "gps_hdop": state.gps_hdop,
                 "gps_utc": state.gps_utc,
@@ -180,6 +174,12 @@ def _snapshot_state(
                 "gps_crs": state.gps_course,
                 "gps_alt_m": state.gps_alt_m,
                 "gps_alt_ft": state.gps_alt_ft,
+            })
+        elif active_idx == 2:  # FuelIntTab (0x3Fx fuel candidates + hardware interrupts)
+            int_seq = state.int_seq
+            snap.update({
+                "last_stat_sweep": state.last_stat_sweep,
+                "cands_3fx": {k: list(v) for k, v in state.fuel_candidates_3fx.items()},
                 "int_seq": int_seq,
                 "int_snap": list(state.int_events) if int_seq != last_int_seq else None,
             })
@@ -350,10 +350,10 @@ def build_and_run_gui(
     nb = ttk.Notebook(root)
     nb.pack(fill="both", expand=True, padx=4, pady=(2, 4))
 
-    f_dec, f_sen, f_gps, f_raw, f_ver = (ttk.Frame(nb) for _ in range(5))
+    f_dec, f_sen, f_int, f_raw, f_ver = (ttk.Frame(nb) for _ in range(5))
     nb.add(f_dec, text="Decoded")
-    nb.add(f_sen, text="Sensors")
-    nb.add(f_gps, text="GPS/INT")
+    nb.add(f_sen, text="Sensors/GPS")
+    nb.add(f_int, text="INT/0x3Fx")
     nb.add(f_raw, text="Raw CAN")
     nb.add(f_ver, text="Version")
 
@@ -367,7 +367,7 @@ def build_and_run_gui(
 
     decoded_tab = DecodedTab(f_dec)
     sensors_tab = SensorsTab(f_sen, controller)
-    gps_tab = GpsIntTab(f_gps, controller)
+    fuel_int_tab = FuelIntTab(f_int, controller)
     raw_tab = RawCanTab(f_raw)
     ver_tab = VersionTab(f_ver, version_report, rescan_versions)
 
@@ -401,7 +401,9 @@ def build_and_run_gui(
 
         now_mono = time.monotonic()
         active_idx = active_idx_ref[0]
-        snap = _snapshot_state(state, now_mono, active_idx, raw_tab.last_raw_seq, gps_tab.last_int_seq)
+        snap = _snapshot_state(
+            state, now_mono, active_idx, raw_tab.last_raw_seq, fuel_int_tab.last_int_seq
+        )
 
         # --- Top Bar (cached so unchanged widgets skip Tcl/X11 calls) ---
         conn_status = snap["conn_status"]
@@ -457,12 +459,13 @@ def build_and_run_gui(
         elif active_idx == 1:
             sensors_tab.update(snap)
         elif active_idx == 2:
-            gps_tab.update(snap)
+            fuel_int_tab.update(snap)
         elif active_idx == 3:
             raw_tab.update(snap, state, force=force_raw)
         elif active_idx == 4:
             ver_tab.update(fw_ver, fw_src, snap["log_target_label"], snap["log_dir_str"])
 
+    # Keep VIEW_KEYS unchanged so Feather-side VIEW:<NAME> protocol remains compatible
     def on_tab_changed(_event=None) -> None:
         idx = nb.index(nb.select())
         active_idx_ref[0] = idx

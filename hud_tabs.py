@@ -5,21 +5,25 @@ Consolidated 7" (800x480) HUD tab views (optimized for Raspberry Pi 3):
   - DecodedTab (Tab 1): Power Mode, RPM, Coolant (°F primary / °C secondary),
                         Voltage (INA vs 0x12A*), VIN, Fuel scan, SW-CAN note,
                         correlated & bench frames
-  - SensorsTab (Tab 2): Unified Adafruit sensor dashboard on a single screen:
-                        SCD-30 (CO2, %RH, Temp & Dew Pt °F/°C, status/errors),
-                        INA228 (Bus V, Current + bar, Power, Shunt mV, Energy,
-                        Die Temp °F/°C, Alert D9, Reset button), and
-                        LSM6DSOX + LIS3MDL (G-force bubble + Z bar + ax/ay/az,
-                        compact gyro bars + IMU Temp °F/°C + INT1/INT2 counters,
-                        compass bezel + mx/my/mz + mag status)
-  - GpsIntTab  (Tab 3): Ultimate GPS status/controls, 0x3Fx scan, INT event log
+  - SensorsTab (Tab 2): Unified Adafruit sensor + GPS dashboard on one screen:
+                        Top    : SCD-30 (CO2, %RH, Temp & Dew Pt °F/°C, status/errors)
+                                 and INA228 (Bus V, Current + bar, Power, Shunt mV,
+                                 Energy, Die Temp °F/°C, Alert D9, Reset button)
+                        Middle : LSM6DSOX + LIS3MDL (G-force bubble + Z bar + ax/ay/az,
+                                 compact gyro bars + IMU Temp °F/°C + INT1/INT2 counters,
+                                 compass bezel + mx/my/mz + mag status)
+                        Bottom : Ultimate GPS Breakout V3 (Lat/Lon, Speed, Course +
+                                 cardinal, Altitude ft/m, UTC date/time, En/Fix/q/Sats/HDOP,
+                                 Toggle GPS button)
+  - FuelIntTab (Tab 3): 0x3Fx fuel candidate scan (with Sweep Now button & sweep readout)
+                        and hardware interrupt event log (D6 | D9 | D12)
   - RawCanTab  (Tab 4): Throttled, run-batched color-coded raw CAN/SYS/STAT/SCD stream
   - VersionTab (Tab 5): Logger version, YukonFeather FW version, log target, module matrix
 
 All temperatures across DecodedTab and SensorsTab emphasize Fahrenheit (°F)
 with Celsius (°C) displayed smaller directly beneath.
 
-Version: V0.1.2.1
+Version: V0.1.2.2
 """
 
 from __future__ import annotations
@@ -62,10 +66,14 @@ if TYPE_CHECKING:
     from logger_controller import LoggerController
     from telemetry_state import TelemetryState
 
-__version__ = "0.1.2.1"
-VERSION_TAG = "V0.1.2.1"
+__version__ = "0.1.2.2"
+VERSION_TAG = "V0.1.2.2"
 
 _DIVIDER_STRONG = "#384A63"
+_CARDINALS = (
+    "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
+)
 
 
 def _c_to_f(temp_c: float) -> float:
@@ -78,6 +86,20 @@ def _temp_alert_color(temp_c: float, default_color: str = ACCENT_CYAN) -> str:
     if temp_c >= 60.0:
         return ACCENT_AMBER
     return default_color
+
+
+def _deg_to_cardinal(deg: float) -> str:
+    return _CARDINALS[int((deg % 360.0 + 11.25) // 22.5) % 16]
+
+
+def _split_gps_utc(utc_str: str) -> tuple[str, str]:
+    """Splits ISO UTC timestamp into (time_part, date_part) for compact display."""
+    if not utc_str or utc_str == "—":
+        return "—", "UTC"
+    if "T" in utc_str:
+        date_part, time_part = utc_str.split("T", 1)
+        return time_part, date_part
+    return utc_str, "UTC"
 
 
 def _batch_tagged_runs(frames) -> list[str]:
@@ -364,9 +386,9 @@ class DecodedTab:
 
 
 # ---------------------------------------------------------------------------
-# Tab 2: Unified Adafruit Sensors (SCD-30 | INA228 | LSM6DSOX + LIS3MDL)
+# Tab 2: Unified Adafruit Sensors + GPS (SCD-30 | INA228 | IMU/MAG | GPS)
 # ---------------------------------------------------------------------------
-def _make_grid_cell(parent, row: int, col: int, label: str, n_rows: int, n_cols: int):
+def _make_grid_cell(parent, row: int, col: int, label: str, n_rows: int, n_cols: int, pad_top: int = 1):
     """Creates a high-contrast BG_WELL metric cell with 1 px BORDER_SUBTLE grid lines."""
     import tkinter as tk
 
@@ -380,18 +402,20 @@ def _make_grid_cell(parent, row: int, col: int, label: str, n_rows: int, n_cols:
     )
     tk.Label(
         cell, text=label, bg=BG_WELL, fg=FG_MUTED,
-        font=("DejaVu Sans", 7, "bold"),
-    ).pack(pady=(3, 0))
+        font=("DejaVu Sans", 6, "bold"), pady=0,
+    ).pack(pady=(pad_top, 0))
     return cell
 
 
 class SensorsTab:
     """
-    Single-screen 800x480 dashboard grouping all Adafruit sensor telemetry:
+    Single-screen 800x480 dashboard grouping all Adafruit sensor & GPS telemetry:
       - Top Left  : SCD-30  (CO2, %RH, Temperature °F/°C, Dew Point °F/°C)
       - Top Right : INA228  (Bus V, Current ±A, Power, Shunt mV, Energy, Die Temp °F/°C, D9, Reset)
-      - Bottom    : LSM6DSOX + LIS3MDL (G-force bubble + Z bar + ax/ay/az,
+      - Middle    : LSM6DSOX + LIS3MDL (G-force bubble + Z bar + ax/ay/az,
                     gyro bars + IMU Temp °F/°C + INT1/INT2, compass + mx/my/mz + status)
+      - Bottom    : Ultimate GPS Breakout V3 (Lat/Lon, Speed, Course + cardinal,
+                    Altitude ft/m, UTC date/time, En/Fix/q/Sats/HDOP, Toggle GPS button)
     """
 
     def __init__(self, parent, controller: LoggerController) -> None:
@@ -402,17 +426,20 @@ class SensorsTab:
         self._last_ina_sig = None
         self._last_imu_sig = None
         self._last_mag_sig = None
+        self._last_gps_sig = None
 
         parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(0, weight=47, minsize=180)
+        parent.rowconfigure(0, weight=37, minsize=140)
         parent.rowconfigure(1, weight=0, minsize=1)
-        parent.rowconfigure(2, weight=53, minsize=196)
+        parent.rowconfigure(2, weight=40, minsize=152)
+        parent.rowconfigure(3, weight=0, minsize=1)
+        parent.rowconfigure(4, weight=23, minsize=78)
 
         # ===================================================================
         # TOP ROW: SCD-30 (Left, 43%) | Divider | INA228 (Right, 57%)
         # ===================================================================
         top_row = tk.Frame(parent, bg=BG_MAIN)
-        top_row.grid(row=0, column=0, sticky="nsew", padx=2, pady=(2, 2))
+        top_row.grid(row=0, column=0, sticky="nsew", padx=2, pady=(2, 1))
         top_row.columnconfigure(0, weight=43, uniform="sen_top")
         top_row.columnconfigure(1, weight=0, minsize=1)
         top_row.columnconfigure(2, weight=57, uniform="sen_top")
@@ -422,29 +449,30 @@ class SensorsTab:
         scd_card = tk.Frame(
             top_row, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1
         )
-        scd_card.grid(row=0, column=0, sticky="nsew", padx=(1, 4))
+        scd_card.grid(row=0, column=0, sticky="nsew", padx=(1, 3))
         tk.Frame(scd_card, bg=ACCENT_MINT, height=2).pack(fill="x", side="top")
 
-        scd_hdr = tk.Frame(scd_card, bg=BG_CARD, height=28)
+        scd_hdr = tk.Frame(scd_card, bg=BG_CARD, height=24)
         scd_hdr.pack(fill="x")
         scd_hdr.pack_propagate(False)
         tk.Label(
             scd_hdr, text="SCD-30", bg=BG_CARD, fg=ACCENT_MINT,
-            font=("DejaVu Sans", 8, "bold"),
+            font=("DejaVu Sans", 8, "bold"), pady=0,
         ).pack(side="left", padx=(8, 3))
         tk.Label(
             scd_hdr, text="• CO₂ & CABIN", bg=BG_CARD, fg=FG_MUTED,
-            font=("DejaVu Sans", 8, "bold"),
+            font=("DejaVu Sans", 8, "bold"), pady=0,
         ).pack(side="left")
         tk.Label(
             scd_hdr, text="UART", bg=BG_CARD, fg=FG_DIM,
-            font=("DejaVu Sans Mono", 6, "bold"),
+            font=("DejaVu Sans Mono", 6, "bold"), pady=0,
         ).pack(side="left", padx=(5, 0))
         self.lbl_scd_pill = make_pill(scd_hdr, "INIT", "#1B2838", ACCENT_CYAN)
+        self.lbl_scd_pill.configure(pady=1)
         self.lbl_scd_pill.pack(side="right", padx=(3, 6), pady=3)
         self.lbl_scd_err = tk.Label(
             scd_hdr, text="ERR:0", bg=BG_CARD, fg=FG_DIM,
-            font=("DejaVu Sans Mono", 7, "bold"),
+            font=("DejaVu Sans Mono", 7, "bold"), pady=0,
         )
         self.lbl_scd_err.pack(side="right", padx=(0, 3))
 
@@ -458,95 +486,98 @@ class SensorsTab:
             scd_grid.rowconfigure(r, weight=1, uniform="scd_r")
 
         # (0,0) CO2
-        cell_co2 = _make_grid_cell(scd_grid, 0, 0, "CO₂ LEVEL", 2, 2)
+        cell_co2 = _make_grid_cell(scd_grid, 0, 0, "CO₂ LEVEL", 2, 2, pad_top=1)
         self.lbl_scd_co2 = tk.Label(
             cell_co2, text="— ppm", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 15, "bold"),
+            font=("DejaVu Sans", 13, "bold"), pady=0,
         )
         self.lbl_scd_co2.pack(expand=True)
-        self.co2_bar_cv = tk.Canvas(cell_co2, width=1, height=5, bg=BG_BAR, highlightthickness=0)
-        self.co2_bar_cv.pack(fill="x", padx=12, pady=(0, 0))
-        self.co2_bar_rect = self.co2_bar_cv.create_rectangle(0, 0, 0, 5, fill=ACCENT_GREEN, width=0)
+        self.co2_bar_cv = tk.Canvas(cell_co2, width=1, height=4, bg=BG_BAR, highlightthickness=0)
+        self.co2_bar_cv.pack(fill="x", padx=12, pady=0)
+        self.co2_bar_rect = self.co2_bar_cv.create_rectangle(0, 0, 0, 4, fill=ACCENT_GREEN, width=0)
         self.lbl_scd_qual = tk.Label(
             cell_co2, text="INIT", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans", 7, "bold"),
+            font=("DejaVu Sans", 6, "bold"), pady=0,
         )
-        self.lbl_scd_qual.pack(pady=(0, 2))
+        self.lbl_scd_qual.pack(pady=(0, 1))
 
         # (0,1) Humidity
-        cell_rh = _make_grid_cell(scd_grid, 0, 1, "HUMIDITY", 2, 2)
+        cell_rh = _make_grid_cell(scd_grid, 0, 1, "HUMIDITY", 2, 2, pad_top=1)
         self.lbl_scd_rh = tk.Label(
             cell_rh, text="— %RH", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 15, "bold"),
+            font=("DejaVu Sans", 13, "bold"), pady=0,
         )
         self.lbl_scd_rh.pack(expand=True)
-        self.rh_bar_cv = tk.Canvas(cell_rh, width=1, height=5, bg=BG_BAR, highlightthickness=0)
-        self.rh_bar_cv.pack(fill="x", padx=12, pady=(0, 0))
-        self.rh_bar_rect = self.rh_bar_cv.create_rectangle(0, 0, 0, 5, fill=ACCENT_BLUE, width=0)
+        self.rh_bar_cv = tk.Canvas(cell_rh, width=1, height=4, bg=BG_BAR, highlightthickness=0)
+        self.rh_bar_cv.pack(fill="x", padx=12, pady=0)
+        self.rh_bar_rect = self.rh_bar_cv.create_rectangle(0, 0, 0, 4, fill=ACCENT_BLUE, width=0)
         self.lbl_scd_rh_sub = tk.Label(
             cell_rh, text="—", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans", 7, "bold"),
+            font=("DejaVu Sans", 6, "bold"), pady=0,
         )
-        self.lbl_scd_rh_sub.pack(pady=(0, 2))
+        self.lbl_scd_rh_sub.pack(pady=(0, 1))
 
         # (1,0) Temperature (°F primary, °C smaller beneath)
-        cell_t = _make_grid_cell(scd_grid, 1, 0, "TEMPERATURE", 2, 2)
+        cell_t = _make_grid_cell(scd_grid, 1, 0, "TEMPERATURE", 2, 2, pad_top=1)
         self.lbl_scd_tf = tk.Label(
             cell_t, text="— °F", bg=BG_WELL, fg=ACCENT_CYAN,
-            font=("DejaVu Sans", 15, "bold"),
+            font=("DejaVu Sans", 13, "bold"), pady=0,
         )
         self.lbl_scd_tf.pack(expand=True)
         self.lbl_scd_tc = tk.Label(
             cell_t, text="— °C", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 8),
+            font=("DejaVu Sans", 7), pady=0,
         )
-        self.lbl_scd_tc.pack(pady=(0, 2))
+        self.lbl_scd_tc.pack(pady=(0, 1))
 
         # (1,1) Dew Point (°F primary, °C smaller beneath)
-        cell_dp = _make_grid_cell(scd_grid, 1, 1, "DEW POINT", 2, 2)
+        cell_dp = _make_grid_cell(scd_grid, 1, 1, "DEW POINT", 2, 2, pad_top=1)
         self.lbl_scd_dpf = tk.Label(
             cell_dp, text="— °F", bg=BG_WELL, fg=ACCENT_BLUE,
-            font=("DejaVu Sans", 15, "bold"),
+            font=("DejaVu Sans", 13, "bold"), pady=0,
         )
         self.lbl_scd_dpf.pack(expand=True)
         self.lbl_scd_dpc = tk.Label(
             cell_dp, text="— °C", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 8),
+            font=("DejaVu Sans", 7), pady=0,
         )
-        self.lbl_scd_dpc.pack(pady=(0, 2))
+        self.lbl_scd_dpc.pack(pady=(0, 1))
 
         # --- Vertical divider between SCD-30 and INA228 ---
-        tk.Frame(top_row, bg=_DIVIDER_STRONG, width=1).grid(row=0, column=1, sticky="ns", pady=4)
+        tk.Frame(top_row, bg=_DIVIDER_STRONG, width=1).grid(row=0, column=1, sticky="ns", pady=3)
 
         # --- INA228 Card ---
         ina_card = tk.Frame(
             top_row, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1
         )
-        ina_card.grid(row=0, column=2, sticky="nsew", padx=(4, 1))
+        ina_card.grid(row=0, column=2, sticky="nsew", padx=(3, 1))
         tk.Frame(ina_card, bg=ACCENT_GREEN, height=2).pack(fill="x", side="top")
 
-        ina_hdr = tk.Frame(ina_card, bg=BG_CARD, height=28)
+        ina_hdr = tk.Frame(ina_card, bg=BG_CARD, height=24)
         ina_hdr.pack(fill="x")
         ina_hdr.pack_propagate(False)
         tk.Label(
             ina_hdr, text="INA228", bg=BG_CARD, fg=ACCENT_GREEN,
-            font=("DejaVu Sans", 8, "bold"),
+            font=("DejaVu Sans", 8, "bold"), pady=0,
         ).pack(side="left", padx=(8, 3))
         tk.Label(
             ina_hdr, text="• POWER & BUS", bg=BG_CARD, fg=FG_MUTED,
-            font=("DejaVu Sans", 8, "bold"),
+            font=("DejaVu Sans", 8, "bold"), pady=0,
         ).pack(side="left")
 
         self.btn_ina_reset = tk.Button(
             ina_hdr, text="Reset (r)", bg="#263547", fg=FG_TEXT,
             activebackground="#364B63", activeforeground=FG_TEXT,
-            relief="flat", font=("DejaVu Sans", 7, "bold"),
+            relief="flat", bd=0, highlightthickness=0,
+            font=("DejaVu Sans", 7, "bold"),
             padx=7, pady=1, command=lambda: controller.queue_command("r"),
         )
-        self.btn_ina_reset.pack(side="right", padx=(3, 6), pady=2)
+        self.btn_ina_reset.pack(side="right", padx=(3, 6), pady=3)
         self.lbl_ina_pill = make_pill(ina_hdr, "OFFLINE", "#331A1D", ACCENT_RED)
+        self.lbl_ina_pill.configure(pady=1)
         self.lbl_ina_pill.pack(side="right", padx=2, pady=3)
         self.lbl_ina_alrt = make_pill(ina_hdr, "D9 OK", "#1E2530", FG_DIM)
+        self.lbl_ina_alrt.configure(pady=1)
         self.lbl_ina_alrt.pack(side="right", padx=2, pady=3)
 
         tk.Frame(ina_card, bg=BORDER_SUBTLE, height=1).pack(fill="x")
@@ -559,97 +590,97 @@ class SensorsTab:
             ina_grid.rowconfigure(r, weight=1, uniform="ina_r")
 
         # (0,0) Bus Voltage
-        cell_v = _make_grid_cell(ina_grid, 0, 0, "BUS VOLTAGE", 2, 3)
+        cell_v = _make_grid_cell(ina_grid, 0, 0, "BUS VOLTAGE", 2, 3, pad_top=1)
         self.lbl_ina_v = tk.Label(
             cell_v, text="— V", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 15, "bold"),
+            font=("DejaVu Sans", 13, "bold"), pady=0,
         )
         self.lbl_ina_v.pack(expand=True)
         self.lbl_ina_vsub = tk.Label(
             cell_v, text="WAITING", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans", 7, "bold"),
+            font=("DejaVu Sans", 6, "bold"), pady=0,
         )
-        self.lbl_ina_vsub.pack(pady=(0, 2))
+        self.lbl_ina_vsub.pack(pady=(0, 1))
 
         # (0,1) Current + bidirectional bar (-10A .. +10A)
-        cell_i = _make_grid_cell(ina_grid, 0, 1, "CURRENT", 2, 3)
+        cell_i = _make_grid_cell(ina_grid, 0, 1, "CURRENT", 2, 3, pad_top=1)
         self.lbl_ina_curr = tk.Label(
             cell_i, text="— A", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 14, "bold"),
+            font=("DejaVu Sans", 13, "bold"), pady=0,
         )
         self.lbl_ina_curr.pack(expand=True)
-        self.curr_bar_cv = tk.Canvas(cell_i, width=1, height=6, bg=BG_BAR, highlightthickness=0)
-        self.curr_bar_cv.pack(fill="x", padx=10, pady=(0, 0))
-        self.curr_bar_rect = self.curr_bar_cv.create_rectangle(0, 1, 0, 5, fill=ACCENT_CYAN, width=0)
-        self.curr_bar_mid = self.curr_bar_cv.create_line(0, 0, 0, 6, fill=FG_MUTED, width=1)
+        self.curr_bar_cv = tk.Canvas(cell_i, width=1, height=5, bg=BG_BAR, highlightthickness=0)
+        self.curr_bar_cv.pack(fill="x", padx=10, pady=0)
+        self.curr_bar_rect = self.curr_bar_cv.create_rectangle(0, 1, 0, 4, fill=ACCENT_CYAN, width=0)
+        self.curr_bar_mid = self.curr_bar_cv.create_line(0, 0, 0, 5, fill=FG_MUTED, width=1)
         tk.Label(
             cell_i, text="-10A      0      +10A", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans Mono", 6),
-        ).pack(pady=(0, 2))
+            font=("DejaVu Sans Mono", 6), pady=0,
+        ).pack(pady=(0, 1))
 
         # (0,2) Power
-        cell_p = _make_grid_cell(ina_grid, 0, 2, "POWER", 2, 3)
+        cell_p = _make_grid_cell(ina_grid, 0, 2, "POWER", 2, 3, pad_top=1)
         self.lbl_ina_pow = tk.Label(
             cell_p, text="— W", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 14, "bold"),
+            font=("DejaVu Sans", 13, "bold"), pady=0,
         )
         self.lbl_ina_pow.pack(expand=True)
         tk.Label(
             cell_p, text="INSTANT", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans", 7, "bold"),
-        ).pack(pady=(0, 2))
+            font=("DejaVu Sans", 6, "bold"), pady=0,
+        ).pack(pady=(0, 1))
 
         # (1,0) Shunt mV
-        cell_sh = _make_grid_cell(ina_grid, 1, 0, "SHUNT DROP", 2, 3)
+        cell_sh = _make_grid_cell(ina_grid, 1, 0, "SHUNT DROP", 2, 3, pad_top=1)
         self.lbl_ina_shunt = tk.Label(
             cell_sh, text="— mV", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 13, "bold"),
+            font=("DejaVu Sans", 12, "bold"), pady=0,
         )
         self.lbl_ina_shunt.pack(expand=True)
         tk.Label(
             cell_sh, text="SENSE mV", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans", 7, "bold"),
-        ).pack(pady=(0, 2))
+            font=("DejaVu Sans", 6, "bold"), pady=0,
+        ).pack(pady=(0, 1))
 
         # (1,1) Energy
-        cell_en = _make_grid_cell(ina_grid, 1, 1, "ENERGY", 2, 3)
+        cell_en = _make_grid_cell(ina_grid, 1, 1, "ENERGY", 2, 3, pad_top=1)
         self.lbl_ina_en = tk.Label(
             cell_en, text="— J", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 13, "bold"),
+            font=("DejaVu Sans", 12, "bold"), pady=0,
         )
         self.lbl_ina_en.pack(expand=True)
         tk.Label(
             cell_en, text="ACCUMULATED", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans", 7, "bold"),
-        ).pack(pady=(0, 2))
+            font=("DejaVu Sans", 6, "bold"), pady=0,
+        ).pack(pady=(0, 1))
 
         # (1,2) Die Temp (°F primary, °C smaller beneath)
-        cell_die = _make_grid_cell(ina_grid, 1, 2, "DIE TEMP", 2, 3)
+        cell_die = _make_grid_cell(ina_grid, 1, 2, "DIE TEMP", 2, 3, pad_top=1)
         self.lbl_ina_dief = tk.Label(
             cell_die, text="— °F", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 15, "bold"),
+            font=("DejaVu Sans", 13, "bold"), pady=0,
         )
         self.lbl_ina_dief.pack(expand=True)
         self.lbl_ina_diec = tk.Label(
             cell_die, text="— °C", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 8),
+            font=("DejaVu Sans", 7), pady=0,
         )
-        self.lbl_ina_diec.pack(pady=(0, 2))
+        self.lbl_ina_diec.pack(pady=(0, 1))
 
         # ===================================================================
-        # HORIZONTAL DIVIDER between Top (Env/Power) & Bottom (IMU/Mag)
+        # HORIZONTAL DIVIDER between Top (Env/Power) & Middle (IMU/Mag)
         # ===================================================================
         tk.Frame(parent, bg=_DIVIDER_STRONG, height=1).grid(
             row=1, column=0, sticky="ew", padx=6, pady=1
         )
 
         # ===================================================================
-        # BOTTOM ROW: LSM6DSOX + LIS3MDL (Full Width)
+        # MIDDLE ROW: LSM6DSOX + LIS3MDL (Full Width)
         # ===================================================================
         imu_card = tk.Frame(
             parent, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1
         )
-        imu_card.grid(row=2, column=0, sticky="nsew", padx=3, pady=(2, 2))
+        imu_card.grid(row=2, column=0, sticky="nsew", padx=3, pady=1)
 
         # Split accent strip: Cyan (LSM6DSOX) | Yellow (LIS3MDL)
         accent_bar = tk.Frame(imu_card, height=2, bg=BG_CARD)
@@ -659,29 +690,31 @@ class SensorsTab:
         tk.Frame(accent_bar, bg=ACCENT_CYAN, height=2).grid(row=0, column=0, sticky="ew")
         tk.Frame(accent_bar, bg=ACCENT_YELLOW, height=2).grid(row=0, column=1, sticky="ew")
 
-        imu_hdr = tk.Frame(imu_card, bg=BG_CARD, height=24)
+        imu_hdr = tk.Frame(imu_card, bg=BG_CARD, height=22)
         imu_hdr.pack(fill="x")
         imu_hdr.pack_propagate(False)
         tk.Label(
             imu_hdr, text="LSM6DSOX", bg=BG_CARD, fg=ACCENT_CYAN,
-            font=("DejaVu Sans", 8, "bold"),
+            font=("DejaVu Sans", 8, "bold"), pady=0,
         ).pack(side="left", padx=(8, 0))
         tk.Label(
             imu_hdr, text=" + ", bg=BG_CARD, fg=FG_DIM,
-            font=("DejaVu Sans", 8, "bold"),
+            font=("DejaVu Sans", 8, "bold"), pady=0,
         ).pack(side="left")
         tk.Label(
             imu_hdr, text="LIS3MDL", bg=BG_CARD, fg=ACCENT_YELLOW,
-            font=("DejaVu Sans", 8, "bold"),
+            font=("DejaVu Sans", 8, "bold"), pady=0,
         ).pack(side="left")
         tk.Label(
             imu_hdr, text="  •  6-DoF IMU & 3-AXIS MAGNETOMETER", bg=BG_CARD, fg=FG_MUTED,
-            font=("DejaVu Sans", 8, "bold"),
+            font=("DejaVu Sans", 8, "bold"), pady=0,
         ).pack(side="left")
 
         self.lbl_mag_pill = make_pill(imu_hdr, "○ MAG", "#1E2530", FG_DIM)
+        self.lbl_mag_pill.configure(pady=1)
         self.lbl_mag_pill.pack(side="right", padx=(2, 6), pady=2)
         self.lbl_imu_pill = make_pill(imu_hdr, "○ IMU", "#1E2530", FG_DIM)
+        self.lbl_imu_pill.configure(pady=1)
         self.lbl_imu_pill.pack(side="right", padx=2, pady=2)
 
         tk.Frame(imu_card, bg=BORDER_SUBTLE, height=1).pack(fill="x")
@@ -700,60 +733,61 @@ class SensorsTab:
         z_acc.grid(row=0, column=0, sticky="nsew")
 
         acc_sub = tk.Frame(z_acc, bg=BG_WELL)
-        acc_sub.pack(fill="x", padx=8, pady=(2, 0))
+        acc_sub.pack(fill="x", padx=8, pady=(1, 0))
         tk.Label(
             acc_sub, text="ACCEL G-FORCE", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 7, "bold"),
+            font=("DejaVu Sans", 6, "bold"), pady=0,
         ).pack(side="left")
         tk.Label(
             acc_sub, text="±2g", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans Mono", 7),
+            font=("DejaVu Sans Mono", 6), pady=0,
         ).pack(side="right")
 
         acc_mid = tk.Frame(z_acc, bg=BG_WELL)
-        acc_mid.pack(fill="both", expand=True, padx=(4, 6), pady=(0, 2))
+        acc_mid.pack(fill="both", expand=True, padx=(4, 6), pady=(0, 1))
 
-        self.acc_cv = tk.Canvas(acc_mid, width=164, height=140, bg=BG_WELL, highlightthickness=0)
+        self.acc_cv = tk.Canvas(acc_mid, width=152, height=110, bg=BG_WELL, highlightthickness=0)
         self.acc_cv.pack(side="left", anchor="center")
-        self.acc_cx, self.acc_cy, self.acc_r = 66, 70, 56
+        self.acc_cx, self.acc_cy, self.acc_r = 58, 55, 44
+        self.acc_z_span = 40.0
         cx, cy, r = self.acc_cx, self.acc_cy, self.acc_r
         self.acc_cv.create_oval(cx - r, cy - r, cx + r, cy + r, outline="#304054", width=2)
         self.acc_cv.create_oval(cx - r // 2, cy - r // 2, cx + r // 2, cy + r // 2, outline="#1F2A38")
         self.acc_cv.create_line(cx - r, cy, cx + r, cy, fill="#1F2A38")
         self.acc_cv.create_line(cx, cy - r, cx, cy + r, fill="#1F2A38")
-        self.acc_cv.create_text(cx + r - 10, cy - 8, text="+X", fill=FG_MUTED, font=("DejaVu Sans Mono", 6))
-        self.acc_cv.create_text(cx + 10, cy - r + 9, text="+Y", fill=FG_MUTED, font=("DejaVu Sans Mono", 6))
-        self.acc_cv.create_text(cx, cy + r - 8, text="±2g", fill=FG_DIM, font=("DejaVu Sans Mono", 6))
-        self.acc_dot = self.acc_cv.create_oval(cx - 7, cy - 7, cx + 7, cy + 7, fill=ACCENT_CYAN, outline="white", width=1)
+        self.acc_cv.create_text(cx + r - 9, cy - 7, text="+X", fill=FG_MUTED, font=("DejaVu Sans Mono", 6))
+        self.acc_cv.create_text(cx + 9, cy - r + 8, text="+Y", fill=FG_MUTED, font=("DejaVu Sans Mono", 6))
+        self.acc_cv.create_text(cx, cy + r - 7, text="±2g", fill=FG_DIM, font=("DejaVu Sans Mono", 6))
+        self.acc_dot = self.acc_cv.create_oval(cx - 6, cy - 6, cx + 6, cy + 6, fill=ACCENT_CYAN, outline="white", width=1)
 
-        # Z-axis bar (symmetric around y=70, span +/-51 px)
-        self.acc_cv.create_text(147, 9, text="Z", fill=FG_MUTED, font=("DejaVu Sans Mono", 7, "bold"))
-        self.acc_cv.create_rectangle(141, 18, 153, 122, fill=BG_BAR, outline="")
-        self.acc_cv.create_line(138, 70, 156, 70, fill=FG_MUTED)
-        self.az_rect = self.acc_cv.create_rectangle(142, 70, 152, 70, fill=ACCENT_AMBER, width=0)
-        self.acc_cv.create_text(147, 132, text="±2g", fill=FG_DIM, font=("DejaVu Sans Mono", 6))
+        # Z-axis bar (symmetric around cy=55, span +/-40 px)
+        self.acc_cv.create_text(134, 8, text="Z", fill=FG_MUTED, font=("DejaVu Sans Mono", 7, "bold"))
+        self.acc_cv.create_rectangle(128, 15, 140, 95, fill=BG_BAR, outline="")
+        self.acc_cv.create_line(125, cy, 143, cy, fill=FG_MUTED)
+        self.az_rect = self.acc_cv.create_rectangle(129, cy, 139, cy, fill=ACCENT_AMBER, width=0)
+        self.acc_cv.create_text(134, 103, text="±2g", fill=FG_DIM, font=("DejaVu Sans Mono", 6))
 
         acc_nums = tk.Frame(acc_mid, bg=BG_WELL)
-        acc_nums.pack(side="right", fill="y", padx=(2, 2), pady=2)
+        acc_nums.pack(side="right", fill="y", padx=(2, 2), pady=1)
         tk.Label(
             acc_nums, text="m/s²", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans Mono", 7), anchor="e",
+            font=("DejaVu Sans Mono", 6), anchor="e", pady=0,
         ).pack(fill="x", pady=(1, 1))
         self.lbl_ax = self._make_axis_row(acc_nums, "AX", ACCENT_CYAN, tk)
         self.lbl_ay = self._make_axis_row(acc_nums, "AY", ACCENT_CYAN, tk)
         self.lbl_az = self._make_axis_row(acc_nums, "AZ", ACCENT_AMBER, tk)
-        tk.Frame(acc_nums, bg=BORDER_SUBTLE, height=1).pack(fill="x", pady=(3, 2))
+        tk.Frame(acc_nums, bg=BORDER_SUBTLE, height=1).pack(fill="x", pady=(2, 2))
         gtot_row = tk.Frame(acc_nums, bg=BG_WELL)
         gtot_row.pack(fill="x")
-        tk.Label(gtot_row, text="|G|", bg=BG_WELL, fg=FG_DIM, font=("DejaVu Sans Mono", 7, "bold")).pack(side="left")
+        tk.Label(gtot_row, text="|G|", bg=BG_WELL, fg=FG_DIM, font=("DejaVu Sans Mono", 7, "bold"), pady=0).pack(side="left")
         self.lbl_gtot = tk.Label(
             gtot_row, text="0.00 g", bg=BG_WELL, fg=FG_TEXT,
-            font=("DejaVu Sans Mono", 8, "bold"),
+            font=("DejaVu Sans Mono", 8, "bold"), pady=0,
         )
         self.lbl_gtot.pack(side="right", padx=(4, 0))
 
         # Inner divider (Accel | Gyro/Temp/INT)
-        tk.Frame(imu_body, bg=BORDER_SUBTLE, width=1).grid(row=0, column=1, sticky="ns", pady=4)
+        tk.Frame(imu_body, bg=BORDER_SUBTLE, width=1).grid(row=0, column=1, sticky="ns", pady=3)
 
         # --- Zone 1: LSM6DSOX Gyro Bars + IMU Temp (°F/°C) + INT1/INT2 ---
         z_mid = tk.Frame(imu_body, bg=BG_WELL)
@@ -765,33 +799,33 @@ class SensorsTab:
         z_mid.rowconfigure(3, weight=1)
 
         gyr_sub = tk.Frame(z_mid, bg=BG_WELL)
-        gyr_sub.grid(row=0, column=0, sticky="ew", padx=8, pady=(2, 0))
+        gyr_sub.grid(row=0, column=0, sticky="ew", padx=8, pady=(1, 0))
         tk.Label(
             gyr_sub, text="GYROSCOPE", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 7, "bold"),
+            font=("DejaVu Sans", 6, "bold"), pady=0,
         ).pack(side="left")
         tk.Label(
             gyr_sub, text="±250 °/s", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans Mono", 7),
+            font=("DejaVu Sans Mono", 6), pady=0,
         ).pack(side="right")
 
-        self.gyr_cv = tk.Canvas(z_mid, width=198, height=64, bg=BG_WELL, highlightthickness=0)
-        self.gyr_cv.grid(row=1, column=0, padx=4, pady=(1, 2))
+        self.gyr_cv = tk.Canvas(z_mid, width=198, height=54, bg=BG_WELL, highlightthickness=0)
+        self.gyr_cv.grid(row=1, column=0, padx=4, pady=(0, 1))
         self._gyr_mid_x = 76
         self._gyr_max_span = 46
         self._gyr_bars: list[int] = []
         self._gyr_vals: list[int] = []
         for idx, (label, col) in enumerate((("GX", ACCENT_CYAN), ("GY", ACCENT_GREEN), ("GZ", ACCENT_AMBER))):
-            yc = 11 + idx * 21
+            yc = 9 + idx * 18
             self.gyr_cv.create_text(
                 6, yc, text=label, anchor="w", fill=FG_MUTED,
                 font=("DejaVu Sans Mono", 8, "bold"),
             )
-            self.gyr_cv.create_rectangle(28, yc - 5, 124, yc + 5, fill=BG_BAR, outline="")
+            self.gyr_cv.create_rectangle(28, yc - 4, 124, yc + 4, fill=BG_BAR, outline="")
             bid = self.gyr_cv.create_rectangle(
-                self._gyr_mid_x, yc - 4, self._gyr_mid_x, yc + 4, fill=col, outline=""
+                self._gyr_mid_x, yc - 3, self._gyr_mid_x, yc + 3, fill=col, outline=""
             )
-            self.gyr_cv.create_line(self._gyr_mid_x, yc - 7, self._gyr_mid_x, yc + 7, fill=FG_MUTED)
+            self.gyr_cv.create_line(self._gyr_mid_x, yc - 6, self._gyr_mid_x, yc + 6, fill=FG_MUTED)
             vid = self.gyr_cv.create_text(
                 194, yc, text="+0.0", anchor="e", fill=FG_TEXT,
                 font=("DejaVu Sans Mono", 8, "bold"),
@@ -803,7 +837,7 @@ class SensorsTab:
         tk.Frame(z_mid, bg=BORDER_SUBTLE, height=1).grid(row=2, column=0, sticky="ew", padx=6)
 
         mid_bot = tk.Frame(z_mid, bg=BORDER_SUBTLE)
-        mid_bot.grid(row=3, column=0, sticky="nsew", padx=0, pady=0)
+        mid_bot.grid(row=3, column=0, sticky="nsew")
         mid_bot.columnconfigure(0, weight=1, uniform="mb")
         mid_bot.columnconfigure(1, weight=1, uniform="mb")
         mid_bot.rowconfigure(0, weight=1)
@@ -813,40 +847,40 @@ class SensorsTab:
         f_it.grid(row=0, column=0, sticky="nsew", padx=(0, 1))
         tk.Label(
             f_it, text="IMU TEMP", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 7, "bold"),
-        ).pack(pady=(3, 0))
+            font=("DejaVu Sans", 6, "bold"), pady=0,
+        ).pack(pady=(2, 0))
         self.lbl_imu_tf = tk.Label(
             f_it, text="— °F", bg=BG_WELL, fg=ACCENT_CYAN,
-            font=("DejaVu Sans", 14, "bold"),
+            font=("DejaVu Sans", 12, "bold"), pady=0,
         )
         self.lbl_imu_tf.pack(expand=True)
         self.lbl_imu_tc = tk.Label(
             f_it, text="— °C", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 8),
+            font=("DejaVu Sans", 7), pady=0,
         )
-        self.lbl_imu_tc.pack(pady=(0, 3))
+        self.lbl_imu_tc.pack(pady=(0, 2))
 
         # Hardware Interrupts (INT1 / INT2)
         f_int = tk.Frame(mid_bot, bg=BG_WELL)
         f_int.grid(row=0, column=1, sticky="nsew")
         tk.Label(
             f_int, text="INTERRUPTS", bg=BG_WELL, fg=FG_MUTED,
-            font=("DejaVu Sans", 7, "bold"),
-        ).pack(pady=(3, 1))
+            font=("DejaVu Sans", 6, "bold"), pady=0,
+        ).pack(pady=(2, 0))
         r1 = tk.Frame(f_int, bg=BG_WELL)
         r1.pack(fill="x", padx=8, pady=0)
-        tk.Label(r1, text="INT1", bg=BG_WELL, fg=FG_DIM, font=("DejaVu Sans Mono", 7, "bold")).pack(side="left")
-        self.lbl_int1 = tk.Label(r1, text="0", bg=BG_WELL, fg=ACCENT_YELLOW, font=("DejaVu Sans Mono", 9, "bold"))
+        tk.Label(r1, text="INT1", bg=BG_WELL, fg=FG_DIM, font=("DejaVu Sans Mono", 7, "bold"), pady=0).pack(side="left")
+        self.lbl_int1 = tk.Label(r1, text="0", bg=BG_WELL, fg=ACCENT_YELLOW, font=("DejaVu Sans Mono", 8, "bold"), pady=0)
         self.lbl_int1.pack(side="right")
         r2 = tk.Frame(f_int, bg=BG_WELL)
         r2.pack(fill="x", padx=8, pady=0)
-        tk.Label(r2, text="INT2", bg=BG_WELL, fg=FG_DIM, font=("DejaVu Sans Mono", 7, "bold")).pack(side="left")
-        self.lbl_int2 = tk.Label(r2, text="0", bg=BG_WELL, fg=ACCENT_GREEN, font=("DejaVu Sans Mono", 9, "bold"))
+        tk.Label(r2, text="INT2", bg=BG_WELL, fg=FG_DIM, font=("DejaVu Sans Mono", 7, "bold"), pady=0).pack(side="left")
+        self.lbl_int2 = tk.Label(r2, text="0", bg=BG_WELL, fg=ACCENT_GREEN, font=("DejaVu Sans Mono", 8, "bold"), pady=0)
         self.lbl_int2.pack(side="right")
         tk.Label(
             f_int, text="Wakes / DRDY", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans", 6),
-        ).pack(pady=(0, 2))
+            font=("DejaVu Sans", 6), pady=0,
+        ).pack(pady=(0, 1))
 
         # Stronger 2px chip boundary divider (LSM6DSOX | LIS3MDL)
         tk.Frame(imu_body, bg=_DIVIDER_STRONG, width=2).grid(row=0, column=3, sticky="ns")
@@ -856,28 +890,28 @@ class SensorsTab:
         z_mag.grid(row=0, column=4, sticky="nsew")
 
         mag_sub = tk.Frame(z_mag, bg=BG_WELL)
-        mag_sub.pack(fill="x", padx=8, pady=(2, 0))
+        mag_sub.pack(fill="x", padx=8, pady=(1, 0))
         tk.Label(
             mag_sub, text="COMPASS / MAG", bg=BG_WELL, fg=ACCENT_YELLOW,
-            font=("DejaVu Sans", 7, "bold"),
+            font=("DejaVu Sans", 6, "bold"), pady=0,
         ).pack(side="left")
         tk.Label(
             mag_sub, text="LIS3MDL", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans Mono", 7),
+            font=("DejaVu Sans Mono", 6), pady=0,
         ).pack(side="right")
 
         mag_mid = tk.Frame(z_mag, bg=BG_WELL)
-        mag_mid.pack(fill="both", expand=True, padx=(4, 6), pady=(0, 2))
+        mag_mid.pack(fill="both", expand=True, padx=(4, 6), pady=(0, 1))
 
-        self.mag_cv = tk.Canvas(mag_mid, width=150, height=140, bg=BG_WELL, highlightthickness=0)
+        self.mag_cv = tk.Canvas(mag_mid, width=136, height=110, bg=BG_WELL, highlightthickness=0)
         self.mag_cv.pack(side="left", anchor="center")
-        self.mcx, self.mcy, self.mr = 75, 70, 56
+        self.mcx, self.mcy, self.mr = 68, 55, 44
         mcx, mcy, mr = self.mcx, self.mcy, self.mr
         self.mag_cv.create_oval(mcx - mr, mcy - mr, mcx + mr, mcy + mr, outline="#304054", width=2)
-        self.mag_cv.create_oval(mcx - 34, mcy - 34, mcx + 34, mcy + 34, outline="#1B2533", width=1)
+        self.mag_cv.create_oval(mcx - 26, mcy - 26, mcx + 26, mcy + 26, outline="#1B2533", width=1)
         for deg in range(0, 360, 30):
             rad = math.radians(deg)
-            r_in = mr - (8 if deg % 90 == 0 else 4)
+            r_in = mr - (7 if deg % 90 == 0 else 4)
             self.mag_cv.create_line(
                 mcx + r_in * math.sin(rad), mcy - r_in * math.cos(rad),
                 mcx + mr * math.sin(rad), mcy - mr * math.cos(rad),
@@ -887,52 +921,175 @@ class SensorsTab:
         for deg, lab, col in [(0, "N", ACCENT_RED), (90, "E", FG_MUTED), (180, "S", FG_MUTED), (270, "W", FG_MUTED)]:
             rad = math.radians(deg)
             self.mag_cv.create_text(
-                mcx + (mr - 14) * math.sin(rad), mcy - (mr - 14) * math.cos(rad),
-                text=lab, fill=col, font=("DejaVu Sans", 8, "bold"),
+                mcx + (mr - 12) * math.sin(rad), mcy - (mr - 12) * math.cos(rad),
+                text=lab, fill=col, font=("DejaVu Sans", 7, "bold"),
             )
         self.mag_needle = self.mag_cv.create_line(
-            mcx, mcy, mcx, mcy - mr + 20, fill=ACCENT_YELLOW, width=3, arrow="last"
+            mcx, mcy, mcx, mcy - mr + 16, fill=ACCENT_YELLOW, width=2, arrow="last"
         )
-        self.mag_cv.create_oval(mcx - 4, mcy - 4, mcx + 4, mcy + 4, fill=FG_TEXT, outline="")
+        self.mag_cv.create_oval(mcx - 3, mcy - 3, mcx + 3, mcy + 3, fill=FG_TEXT, outline="")
         # Dark backing box ensures heading remains readable even when needle points south
         self.mag_cv.create_rectangle(
-            mcx - 27, mcy + 13, mcx + 27, mcy + 31, fill=BG_WELL, outline="#263142", width=1
+            mcx - 25, mcy + 10, mcx + 25, mcy + 26, fill=BG_WELL, outline="#263142", width=1
         )
         self.mag_hdg_txt = self.mag_cv.create_text(
-            mcx, mcy + 22, text="—°", fill=ACCENT_YELLOW, font=("DejaVu Sans", 9, "bold")
+            mcx, mcy + 18, text="—°", fill=ACCENT_YELLOW, font=("DejaVu Sans", 8, "bold")
         )
 
         mag_nums = tk.Frame(mag_mid, bg=BG_WELL)
-        mag_nums.pack(side="right", fill="y", padx=(2, 2), pady=2)
+        mag_nums.pack(side="right", fill="y", padx=(2, 2), pady=1)
         tk.Label(
             mag_nums, text="µT", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans Mono", 7), anchor="e",
+            font=("DejaVu Sans Mono", 6), anchor="e", pady=0,
         ).pack(fill="x", pady=(1, 1))
         self.lbl_mx = self._make_axis_row(mag_nums, "MX", ACCENT_YELLOW, tk)
         self.lbl_my = self._make_axis_row(mag_nums, "MY", ACCENT_YELLOW, tk)
         self.lbl_mz = self._make_axis_row(mag_nums, "MZ", ACCENT_YELLOW, tk)
-        tk.Frame(mag_nums, bg=BORDER_SUBTLE, height=1).pack(fill="x", pady=(3, 2))
+        tk.Frame(mag_nums, bg=BORDER_SUBTLE, height=1).pack(fill="x", pady=(2, 2))
         tk.Label(
             mag_nums, text="STATUS", bg=BG_WELL, fg=FG_DIM,
-            font=("DejaVu Sans", 7, "bold"),
+            font=("DejaVu Sans", 6, "bold"), pady=0,
         ).pack(anchor="center")
         self.lbl_mag_st = tk.Label(
             mag_nums, text="—", bg="#1E2530", fg=FG_MUTED,
-            font=("DejaVu Sans Mono", 7, "bold"), padx=6, pady=2, wraplength=94,
+            font=("DejaVu Sans Mono", 7, "bold"), padx=6, pady=1, wraplength=94,
         )
-        self.lbl_mag_st.pack(pady=(2, 0))
+        self.lbl_mag_st.pack(pady=(1, 0))
+
+        # ===================================================================
+        # HORIZONTAL DIVIDER between Middle (IMU/Mag) & Bottom (GPS)
+        # ===================================================================
+        tk.Frame(parent, bg=_DIVIDER_STRONG, height=1).grid(
+            row=3, column=0, sticky="ew", padx=6, pady=1
+        )
+
+        # ===================================================================
+        # BOTTOM ROW: ULTIMATE GPS BREAKOUT V3 (Full Width)
+        # ===================================================================
+        gps_card = tk.Frame(
+            parent, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1
+        )
+        gps_card.grid(row=4, column=0, sticky="nsew", padx=3, pady=(1, 2))
+        tk.Frame(gps_card, bg=ACCENT_BLUE, height=2).pack(fill="x", side="top")
+
+        gps_hdr = tk.Frame(gps_card, bg=BG_CARD, height=24)
+        gps_hdr.pack(fill="x")
+        gps_hdr.pack_propagate(False)
+        tk.Label(
+            gps_hdr, text="GPS", bg=BG_CARD, fg=ACCENT_BLUE,
+            font=("DejaVu Sans", 8, "bold"), pady=0,
+        ).pack(side="left", padx=(8, 3))
+        tk.Label(
+            gps_hdr, text="• ULTIMATE GPS V3", bg=BG_CARD, fg=FG_MUTED,
+            font=("DejaVu Sans", 8, "bold"), pady=0,
+        ).pack(side="left")
+        self.lbl_gps_en = tk.Label(
+            gps_hdr, text="EN: NO", bg=BG_CARD, fg=FG_DIM,
+            font=("DejaVu Sans Mono", 7, "bold"), pady=0,
+        )
+        self.lbl_gps_en.pack(side="left", padx=(8, 0))
+
+        self.btn_gps_toggle = tk.Button(
+            gps_hdr, text="Toggle GPS (g)", bg="#263547", fg=FG_TEXT,
+            activebackground="#364B63", activeforeground=FG_TEXT,
+            relief="flat", bd=0, highlightthickness=0,
+            font=("DejaVu Sans", 7, "bold"),
+            padx=8, pady=1, command=lambda: controller.queue_command("g"),
+        )
+        self.btn_gps_toggle.pack(side="right", padx=(3, 6), pady=3)
+        self.lbl_gps_fix_pill = make_pill(gps_hdr, "NO FIX q=0", "#331A1D", ACCENT_RED)
+        self.lbl_gps_fix_pill.configure(pady=1)
+        self.lbl_gps_fix_pill.pack(side="right", padx=2, pady=3)
+        self.lbl_gps_sats_pill = make_pill(gps_hdr, "SATS 0", "#1E2530", FG_MUTED)
+        self.lbl_gps_sats_pill.configure(pady=1)
+        self.lbl_gps_sats_pill.pack(side="right", padx=2, pady=3)
+        self.lbl_gps_hdop_pill = make_pill(gps_hdr, "HDOP —", "#1E2530", FG_MUTED)
+        self.lbl_gps_hdop_pill.configure(pady=1)
+        self.lbl_gps_hdop_pill.pack(side="right", padx=2, pady=3)
+
+        tk.Frame(gps_card, bg=BORDER_SUBTLE, height=1).pack(fill="x")
+
+        gps_grid = tk.Frame(gps_card, bg=BORDER_SUBTLE)
+        gps_grid.pack(fill="both", expand=True)
+        for c, wt in enumerate((27, 15, 13, 19, 26)):
+            gps_grid.columnconfigure(c, weight=wt, uniform="gps_c")
+        gps_grid.rowconfigure(0, weight=1)
+
+        # Col 0: Lat / Lon
+        cell_ll = _make_grid_cell(gps_grid, 0, 0, "LAT / LON", 1, 5, pad_top=1)
+        self.lbl_gps_lat = tk.Label(
+            cell_ll, text="LAT  —", bg=BG_WELL, fg=FG_MUTED,
+            font=("DejaVu Sans Mono", 9, "bold"), pady=0,
+        )
+        self.lbl_gps_lat.pack(expand=True)
+        self.lbl_gps_lon = tk.Label(
+            cell_ll, text="LON  —", bg=BG_WELL, fg=FG_MUTED,
+            font=("DejaVu Sans Mono", 9, "bold"), pady=0,
+        )
+        self.lbl_gps_lon.pack(expand=True, pady=(0, 1))
+
+        # Col 1: Speed
+        cell_spd = _make_grid_cell(gps_grid, 0, 1, "SPEED", 1, 5, pad_top=1)
+        self.lbl_gps_spd = tk.Label(
+            cell_spd, text="— mph", bg=BG_WELL, fg=FG_MUTED,
+            font=("DejaVu Sans", 13, "bold"), pady=0,
+        )
+        self.lbl_gps_spd.pack(expand=True)
+        tk.Label(
+            cell_spd, text="GROUND", bg=BG_WELL, fg=FG_DIM,
+            font=("DejaVu Sans", 6, "bold"), pady=0,
+        ).pack(pady=(0, 1))
+
+        # Col 2: Course
+        cell_crs = _make_grid_cell(gps_grid, 0, 2, "COURSE", 1, 5, pad_top=1)
+        self.lbl_gps_crs = tk.Label(
+            cell_crs, text="—°", bg=BG_WELL, fg=FG_MUTED,
+            font=("DejaVu Sans", 13, "bold"), pady=0,
+        )
+        self.lbl_gps_crs.pack(expand=True)
+        self.lbl_gps_dir = tk.Label(
+            cell_crs, text="—", bg=BG_WELL, fg=FG_DIM,
+            font=("DejaVu Sans", 6, "bold"), pady=0,
+        )
+        self.lbl_gps_dir.pack(pady=(0, 1))
+
+        # Col 3: Altitude (ft primary / m secondary)
+        cell_alt = _make_grid_cell(gps_grid, 0, 3, "ALTITUDE", 1, 5, pad_top=1)
+        self.lbl_gps_alt_ft = tk.Label(
+            cell_alt, text="— ft", bg=BG_WELL, fg=FG_MUTED,
+            font=("DejaVu Sans", 13, "bold"), pady=0,
+        )
+        self.lbl_gps_alt_ft.pack(expand=True)
+        self.lbl_gps_alt_m = tk.Label(
+            cell_alt, text="— m", bg=BG_WELL, fg=FG_MUTED,
+            font=("DejaVu Sans", 7), pady=0,
+        )
+        self.lbl_gps_alt_m.pack(pady=(0, 1))
+
+        # Col 4: UTC Time / Date
+        cell_utc = _make_grid_cell(gps_grid, 0, 4, "UTC TIME", 1, 5, pad_top=1)
+        self.lbl_gps_utc_t = tk.Label(
+            cell_utc, text="—", bg=BG_WELL, fg=FG_MUTED,
+            font=("DejaVu Sans Mono", 11, "bold"), pady=0,
+        )
+        self.lbl_gps_utc_t.pack(expand=True)
+        self.lbl_gps_utc_d = tk.Label(
+            cell_utc, text="UTC", bg=BG_WELL, fg=FG_MUTED,
+            font=("DejaVu Sans Mono", 7), pady=0,
+        )
+        self.lbl_gps_utc_d.pack(pady=(0, 1))
 
     @staticmethod
     def _make_axis_row(parent, axis_label: str, label_fg: str, tk):
         row = tk.Frame(parent, bg=BG_WELL)
-        row.pack(fill="x", pady=1)
+        row.pack(fill="x", pady=0)
         tk.Label(
             row, text=axis_label, bg=BG_WELL, fg=label_fg,
-            font=("DejaVu Sans Mono", 8, "bold"), width=2, anchor="w",
+            font=("DejaVu Sans Mono", 8, "bold"), width=2, anchor="w", pady=0,
         ).pack(side="left", padx=(0, 3))
         val = tk.Label(
             row, text="—", bg=BG_WELL, fg=FG_TEXT,
-            font=("DejaVu Sans Mono", 9, "bold"), width=6, anchor="e",
+            font=("DejaVu Sans Mono", 8, "bold"), width=6, anchor="e", pady=0,
         )
         val.pack(side="right")
         return val
@@ -942,6 +1099,7 @@ class SensorsTab:
         self._update_ina(snap)
         self._update_imu(snap)
         self._update_mag(snap)
+        self._update_gps(snap)
 
     def _update_scd(self, snap: dict) -> None:
         co2_w = max(80, self.co2_bar_cv.winfo_width())
@@ -953,7 +1111,6 @@ class SensorsTab:
             return
         self._last_scd_sig = sig
 
-        # Status pill & error counter
         if scd_status == "ONLINE":
             p_bg, p_fg = "#143022", ACCENT_GREEN
         elif scd_status in ("OFFLINE", "READ_ERR", "ERROR"):
@@ -982,7 +1139,7 @@ class SensorsTab:
             set_widget_cached(self.lbl_scd_qual, self._cache, "scd_qual", text=qual, fg=col)
             if self._cache.get("co2_cw") != cw:
                 self._cache["co2_cw"] = cw
-                self.co2_bar_cv.coords(self.co2_bar_rect, 0, 0, cw, 5)
+                self.co2_bar_cv.coords(self.co2_bar_rect, 0, 0, cw, 4)
             set_item_cached(self.co2_bar_cv, self.co2_bar_rect, self._cache, "co2_fill", fill=col)
         else:
             set_widget_cached(self.lbl_scd_co2, self._cache, "scd_co2", text="— ppm", fg=FG_MUTED)
@@ -992,7 +1149,7 @@ class SensorsTab:
             )
             if self._cache.get("co2_cw") != 0:
                 self._cache["co2_cw"] = 0
-                self.co2_bar_cv.coords(self.co2_bar_rect, 0, 0, 0, 5)
+                self.co2_bar_cv.coords(self.co2_bar_rect, 0, 0, 0, 4)
 
         rh = snap["scd_rh"]
         if rh is not None:
@@ -1003,14 +1160,14 @@ class SensorsTab:
             set_widget_cached(self.lbl_scd_rh_sub, self._cache, "scd_rh_sub", text=rh_txt, fg=rh_col if rh >= 70 else FG_MUTED)
             if self._cache.get("rh_rw") != rw:
                 self._cache["rh_rw"] = rw
-                self.rh_bar_cv.coords(self.rh_bar_rect, 0, 0, rw, 5)
+                self.rh_bar_cv.coords(self.rh_bar_rect, 0, 0, rw, 4)
             set_item_cached(self.rh_bar_cv, self.rh_bar_rect, self._cache, "rh_fill", fill=rh_col)
         else:
             set_widget_cached(self.lbl_scd_rh, self._cache, "scd_rh", text="— %RH", fg=FG_MUTED)
             set_widget_cached(self.lbl_scd_rh_sub, self._cache, "scd_rh_sub", text="—", fg=FG_DIM)
             if self._cache.get("rh_rw") != 0:
                 self._cache["rh_rw"] = 0
-                self.rh_bar_cv.coords(self.rh_bar_rect, 0, 0, 0, 5)
+                self.rh_bar_cv.coords(self.rh_bar_rect, 0, 0, 0, 4)
 
         scd_t = snap["scd_temp"]
         if scd_t is not None:
@@ -1040,7 +1197,7 @@ class SensorsTab:
         mid = curr_w / 2.0
         if self._cache.get("ina_mid") != mid:
             self._cache["ina_mid"] = mid
-            self.curr_bar_cv.coords(self.curr_bar_mid, mid, 0, mid, 6)
+            self.curr_bar_cv.coords(self.curr_bar_mid, mid, 0, mid, 5)
 
         if online:
             set_widget_cached(self.lbl_ina_pill, self._cache, "ina_pill", text="ONLINE", bg="#143022", fg=ACCENT_GREEN)
@@ -1073,7 +1230,7 @@ class SensorsTab:
                 c_coords = (round(min(mid, x2)), round(max(mid, x2)))
                 if self._cache.get("ina_cbox") != c_coords:
                     self._cache["ina_cbox"] = c_coords
-                    self.curr_bar_cv.coords(self.curr_bar_rect, c_coords[0], 1, c_coords[1], 5)
+                    self.curr_bar_cv.coords(self.curr_bar_rect, c_coords[0], 1, c_coords[1], 4)
                 set_item_cached(self.curr_bar_cv, self.curr_bar_rect, self._cache, "ina_cfill", fill=c_col, state="normal")
             else:
                 set_widget_cached(self.lbl_ina_curr, self._cache, "ina_curr", text="— A", fg=FG_MUTED)
@@ -1148,12 +1305,13 @@ class SensorsTab:
             self._cache["acc_sig"] = acc_sig
             gx_g = max(-2.0, min(2.0, ax / 9.80665))
             gy_g = max(-2.0, min(2.0, ay / 9.80665))
-            dx = self.acc_cx + (gx_g / 2.0) * (self.acc_r - 8)
-            dy = self.acc_cy - (gy_g / 2.0) * (self.acc_r - 8)
-            self.acc_cv.coords(self.acc_dot, dx - 7, dy - 7, dx + 7, dy + 7)
+            dx = self.acc_cx + (gx_g / 2.0) * (self.acc_r - 7)
+            dy = self.acc_cy - (gy_g / 2.0) * (self.acc_r - 7)
+            self.acc_cv.coords(self.acc_dot, dx - 6, dy - 6, dx + 6, dy + 6)
             gz_g = max(-2.0, min(2.0, az / 9.80665))
-            z_end = 70.0 - (gz_g / 2.0) * 51.0
-            self.acc_cv.coords(self.az_rect, 142, min(70.0, z_end), 152, max(70.0, z_end))
+            cy = float(self.acc_cy)
+            z_end = cy - (gz_g / 2.0) * self.acc_z_span
+            self.acc_cv.coords(self.az_rect, 129, min(cy, z_end), 139, max(cy, z_end))
             g_tot = math.sqrt(ax * ax + ay * ay + az * az) / 9.80665
             set_widget_cached(self.lbl_ax, self._cache, "ax", text=f"{ax:+.2f}")
             set_widget_cached(self.lbl_ay, self._cache, "ay", text=f"{ay:+.2f}")
@@ -1166,10 +1324,10 @@ class SensorsTab:
             mid = self._gyr_mid_x
             max_span = self._gyr_max_span
             for idx, val in enumerate((gx, gy, gz)):
-                yc = 11 + idx * 21
+                yc = 9 + idx * 18
                 frac = max(-1.0, min(1.0, val / 250.0))
                 x2 = mid + frac * max_span
-                self.gyr_cv.coords(self._gyr_bars[idx], min(mid, x2), yc - 4, max(mid, x2), yc + 4)
+                self.gyr_cv.coords(self._gyr_bars[idx], min(mid, x2), yc - 3, max(mid, x2), yc + 3)
                 set_item_cached(self.gyr_cv, self._gyr_vals[idx], self._cache, f"gv_{idx}", text=f"{val:+.1f}")
 
         if imu_t is not None:
@@ -1208,8 +1366,8 @@ class SensorsTab:
                 self.mag_needle,
                 self.mcx,
                 self.mcy,
-                self.mcx + (self.mr - 20) * math.sin(hrad),
-                self.mcy - (self.mr - 20) * math.cos(hrad),
+                self.mcx + (self.mr - 16) * math.sin(hrad),
+                self.mcy - (self.mr - 16) * math.cos(hrad),
             )
             set_item_cached(self.mag_cv, self.mag_hdg_txt, self._cache, "hdg_txt", text=f"{hdg:.1f}°")
 
@@ -1226,11 +1384,131 @@ class SensorsTab:
             st_bg, st_fg = "#1E2530", FG_MUTED
         set_widget_cached(self.lbl_mag_st, self._cache, "mag_st", text=mag_st, bg=st_bg, fg=st_fg)
 
+    def _update_gps(self, snap: dict) -> None:
+        gps_en = snap["gps_en"]
+        gps_fix = snap["gps_fix"]
+        gps_q = snap["gps_q"]
+        gps_sats = snap["gps_sats"]
+        gps_hdop = snap["gps_hdop"]
+        gps_utc = snap["gps_utc"]
+        gps_lat = snap["gps_lat"]
+        gps_lon = snap["gps_lon"]
+        gps_mph = snap["gps_mph"]
+        gps_crs = snap["gps_crs"]
+        gps_alt_m = snap["gps_alt_m"]
+        gps_alt_ft = snap["gps_alt_ft"]
+
+        sig = (
+            gps_en, gps_fix, gps_q, gps_sats,
+            round(gps_hdop, 2) if gps_hdop is not None else None,
+            gps_utc,
+            round(gps_lat, 6) if gps_lat is not None else None,
+            round(gps_lon, 6) if gps_lon is not None else None,
+            round(gps_mph, 1) if gps_mph is not None else None,
+            round(gps_crs, 1) if gps_crs is not None else None,
+            round(gps_alt_m, 1) if gps_alt_m is not None else None,
+            round(gps_alt_ft, 0) if gps_alt_ft is not None else None,
+        )
+        if sig == self._last_gps_sig:
+            return
+        self._last_gps_sig = sig
+
+        # Header enabled tag & pills
+        set_widget_cached(
+            self.lbl_gps_en, self._cache, "gps_en",
+            text="EN: YES" if gps_en else "EN: NO",
+            fg=ACCENT_GREEN if gps_en else FG_DIM,
+        )
+        if not gps_en:
+            set_widget_cached(
+                self.lbl_gps_fix_pill, self._cache, "gps_fix_pill",
+                text="GPS OFF", bg="#1E2530", fg=FG_DIM,
+            )
+        elif gps_fix:
+            set_widget_cached(
+                self.lbl_gps_fix_pill, self._cache, "gps_fix_pill",
+                text=f"FIX q={gps_q}", bg="#143022", fg=ACCENT_GREEN,
+            )
+        else:
+            set_widget_cached(
+                self.lbl_gps_fix_pill, self._cache, "gps_fix_pill",
+                text=f"NO FIX q={gps_q}", bg="#331A1D", fg=ACCENT_RED,
+            )
+
+        set_widget_cached(
+            self.lbl_gps_sats_pill, self._cache, "gps_sats_pill",
+            text=f"SATS {gps_sats}",
+            bg="#143022" if gps_fix else "#1E2530",
+            fg=ACCENT_GREEN if gps_fix else FG_MUTED,
+        )
+
+        if gps_hdop is not None:
+            if gps_hdop < 1.5:
+                h_bg, h_fg = "#143022", ACCENT_GREEN
+            elif gps_hdop < 3.0:
+                h_bg, h_fg = "#3A2914", ACCENT_AMBER
+            else:
+                h_bg, h_fg = "#331A1D", ACCENT_RED
+            set_widget_cached(
+                self.lbl_gps_hdop_pill, self._cache, "gps_hdop_pill",
+                text=f"HDOP {gps_hdop:.2f}", bg=h_bg, fg=h_fg,
+            )
+        else:
+            set_widget_cached(
+                self.lbl_gps_hdop_pill, self._cache, "gps_hdop_pill",
+                text="HDOP —", bg="#1E2530", fg=FG_MUTED,
+            )
+
+        # Coordinates
+        set_widget_cached(
+            self.lbl_gps_lat, self._cache, "gps_lat",
+            text=f"LAT  {gps_lat:+.6f}" if gps_lat is not None else "LAT  —",
+            fg=FG_TEXT if gps_lat is not None else FG_MUTED,
+        )
+        set_widget_cached(
+            self.lbl_gps_lon, self._cache, "gps_lon",
+            text=f"LON  {gps_lon:+.6f}" if gps_lon is not None else "LON  —",
+            fg=FG_TEXT if gps_lon is not None else FG_MUTED,
+        )
+
+        # Speed
+        set_widget_cached(
+            self.lbl_gps_spd, self._cache, "gps_spd",
+            text=f"{gps_mph:.1f} mph" if gps_mph is not None else "— mph",
+            fg=ACCENT_CYAN if gps_mph is not None else FG_MUTED,
+        )
+
+        # Course & cardinal direction
+        if gps_crs is not None:
+            set_widget_cached(self.lbl_gps_crs, self._cache, "gps_crs", text=f"{gps_crs:.1f}°", fg=ACCENT_YELLOW)
+            set_widget_cached(self.lbl_gps_dir, self._cache, "gps_dir", text=_deg_to_cardinal(gps_crs), fg=ACCENT_YELLOW)
+        else:
+            set_widget_cached(self.lbl_gps_crs, self._cache, "gps_crs", text="—°", fg=FG_MUTED)
+            set_widget_cached(self.lbl_gps_dir, self._cache, "gps_dir", text="—", fg=FG_DIM)
+
+        # Altitude (ft primary / m secondary)
+        if gps_alt_ft is not None:
+            set_widget_cached(self.lbl_gps_alt_ft, self._cache, "gps_alt_ft", text=f"{gps_alt_ft:.0f} ft", fg=ACCENT_MINT)
+            m_txt = f"{gps_alt_m:.1f} m" if gps_alt_m is not None else "— m"
+            set_widget_cached(self.lbl_gps_alt_m, self._cache, "gps_alt_m", text=m_txt)
+        else:
+            set_widget_cached(self.lbl_gps_alt_ft, self._cache, "gps_alt_ft", text="— ft", fg=FG_MUTED)
+            set_widget_cached(self.lbl_gps_alt_m, self._cache, "gps_alt_m", text="— m")
+
+        # UTC Timestamp
+        t_part, d_part = _split_gps_utc(gps_utc)
+        has_utc = bool(gps_utc and gps_utc != "—")
+        set_widget_cached(
+            self.lbl_gps_utc_t, self._cache, "gps_utc_t",
+            text=t_part, fg=ACCENT_BLUE if has_utc else FG_MUTED,
+        )
+        set_widget_cached(self.lbl_gps_utc_d, self._cache, "gps_utc_d", text=d_part)
+
 
 # ---------------------------------------------------------------------------
-# Tab 3: GPS, 0x3Fx Fuel Scan & Hardware Interrupts
+# Tab 3: 0x3Fx Fuel Candidates & Hardware Interrupts
 # ---------------------------------------------------------------------------
-class GpsIntTab:
+class FuelIntTab:
     def __init__(self, parent, controller: LoggerController) -> None:
         import tkinter as tk
 
@@ -1238,71 +1516,57 @@ class GpsIntTab:
         self._last_3fx_sig = None
         self._cache: dict = {}
 
-        parent.columnconfigure(0, weight=1, uniform="gps")
-        parent.columnconfigure(1, weight=1, uniform="gps")
-        parent.rowconfigure(0, weight=0, minsize=216)
-        parent.rowconfigure(1, weight=1)
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=48, minsize=168)
+        parent.rowconfigure(1, weight=52, minsize=180)
 
-        c_gps, b_gps = make_card(parent, "ULTIMATE GPS BREAKOUT V3", ACCENT_BLUE)
-        c_gps.grid(row=0, column=0, sticky="nsew", padx=3, pady=3)
-        self.lbl_gps_body = tk.Label(
-            b_gps, text="Waiting for GPS row…", bg=BG_CARD, fg=FG_TEXT,
-            font=("DejaVu Sans Mono", 9), justify="left", anchor="nw",
-        )
-        self.lbl_gps_body.pack(fill="both", expand=True, padx=10, pady=4)
-        gps_btns = tk.Frame(b_gps, bg=BG_CARD)
-        gps_btns.pack(fill="x", padx=8, pady=(0, 8))
+        # --- Top Card: 0x3F0-0x3FF Live Fuel Candidates + Sweep Controls ---
+        c_3fx, b_3fx = make_card(parent, "", ACCENT_AMBER)
+        c_3fx.grid(row=0, column=0, sticky="nsew", padx=3, pady=3)
+
+        hdr_3fx = tk.Frame(b_3fx, bg=BG_CARD)
+        hdr_3fx.pack(fill="x", padx=8, pady=(4, 2))
+        tk.Label(
+            hdr_3fx, text="0x3F0–0x3FF LIVE (FUEL CANDIDATES)",
+            bg=BG_CARD, fg=FG_MUTED, font=("DejaVu Sans", 8, "bold"),
+        ).pack(side="left")
         tk.Button(
-            gps_btns, text="Toggle GPS (g)", bg="#263547", fg=FG_TEXT, activebackground="#364B63",
-            relief="flat", font=("DejaVu Sans", 9, "bold"), pady=8,
-            command=lambda: controller.queue_command("g"),
-        ).pack(side="left", fill="x", expand=True, padx=(0, 4))
-        tk.Button(
-            gps_btns, text="Sweep Now (s)", bg="#263547", fg=FG_TEXT, activebackground="#364B63",
-            relief="flat", font=("DejaVu Sans", 9, "bold"), pady=8,
+            hdr_3fx, text="Sweep Now (s)", bg="#263547", fg=FG_TEXT,
+            activebackground="#364B63", relief="flat",
+            font=("DejaVu Sans", 8, "bold"), padx=12, pady=3,
             command=lambda: controller.queue_command("s"),
-        ).pack(side="left", fill="x", expand=True, padx=(4, 0))
+        ).pack(side="right", padx=(6, 0))
+        self.lbl_sweep = make_pill(hdr_3fx, "Sweep: —", "#1E2530", FG_MUTED)
+        self.lbl_sweep.pack(side="right")
 
-        c_3fx, b_3fx = make_card(parent, "0x3F0–0x3FF LIVE (FUEL CANDIDATES)", ACCENT_AMBER)
-        c_3fx.grid(row=0, column=1, sticky="nsew", padx=3, pady=3)
         self.txt_3fx = tk.Text(
-            b_3fx, bg=BG_WELL, fg=ACCENT_CYAN, font=("DejaVu Sans Mono", 8),
-            relief="flat", state="disabled", height=10, undo=False, insertontime=0, insertofftime=0,
+            b_3fx, bg=BG_WELL, fg=ACCENT_CYAN, font=("DejaVu Sans Mono", 9),
+            relief="flat", height=7, state="disabled", undo=False, insertontime=0, insertofftime=0,
         )
-        self.txt_3fx.pack(fill="both", expand=True, padx=6, pady=6)
+        self.txt_3fx.pack(fill="both", expand=True, padx=6, pady=(2, 6))
 
+        # --- Bottom Card: Hardware Interrupts ---
         c_int, b_int = make_card(
             parent, "HARDWARE INTERRUPTS (D6 MARKER | D9 INA | D12 WAKE)", ACCENT_YELLOW
         )
-        c_int.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=3, pady=3)
+        c_int.grid(row=1, column=0, sticky="nsew", padx=3, pady=(0, 3))
+        int_wrap = tk.Frame(b_int, bg=BG_WELL)
+        int_wrap.pack(fill="both", expand=True, padx=6, pady=6)
+        int_scroll = tk.Scrollbar(int_wrap)
+        int_scroll.pack(side="right", fill="y")
         self.txt_int = tk.Text(
-            b_int, bg=BG_WELL, fg=ACCENT_YELLOW, font=("DejaVu Sans Mono", 9),
-            relief="flat", state="disabled", undo=False, insertontime=0, insertofftime=0,
+            int_wrap, bg=BG_WELL, fg=ACCENT_YELLOW, font=("DejaVu Sans Mono", 9),
+            relief="flat", height=7, yscrollcommand=int_scroll.set, state="disabled",
+            undo=False, insertontime=0, insertofftime=0,
         )
-        self.txt_int.pack(fill="both", expand=True, padx=6, pady=6)
+        self.txt_int.pack(side="left", fill="both", expand=True)
+        int_scroll.config(command=self.txt_int.yview)
 
     def update(self, snap: dict) -> None:
-        gps_lat, gps_lon = snap["gps_lat"], snap["gps_lon"]
-        gps_mph, gps_crs = snap["gps_mph"], snap["gps_crs"]
-        gps_alt_m, gps_alt_ft = snap["gps_alt_m"], snap["gps_alt_ft"]
-        gps_hdop = snap["gps_hdop"]
-        lat_s = f"{gps_lat:.6f}" if gps_lat is not None else "—"
-        lon_s = f"{gps_lon:.6f}" if gps_lon is not None else "—"
-        spd_s = f"{gps_mph:.1f} mph" if gps_mph is not None else "—"
-        crs_s = f"{gps_crs:.1f}°" if gps_crs is not None else "—"
-        alt_s = f"{gps_alt_ft:.0f} ft ({gps_alt_m:.1f} m)" if gps_alt_ft is not None else "—"
-        hdop_s = f"{gps_hdop:.2f}" if gps_hdop is not None else "—"
-        body_txt = (
-            f"Enabled : {'YES' if snap['gps_en'] else 'NO'}   "
-            f"Fix: {'YES' if snap['gps_fix'] else 'NO'} (q={snap['gps_q']})\n"
-            f"Sats    : {snap['gps_sats']}     HDOP: {hdop_s}\n"
-            f"UTC     : {snap['gps_utc']}\n"
-            f"Lat/Lon : {lat_s}, {lon_s}\n"
-            f"Speed   : {spd_s}  Course: {crs_s}\n"
-            f"Alt     : {alt_s}\n"
-            f"Sweep   : {snap['last_stat_sweep']}"
+        set_widget_cached(
+            self.lbl_sweep, self._cache, "sweep",
+            text=f"Sweep: {snap['last_stat_sweep']}",
         )
-        set_widget_cached(self.lbl_gps_body, self._cache, "gps_body", text=body_txt)
 
         cands_3fx = snap["cands_3fx"]
         sig_3fx = tuple(sorted((cid, v[0], v[1]) for cid, v in cands_3fx.items()))
@@ -1311,10 +1575,10 @@ class GpsIntTab:
             self.txt_3fx.config(state="normal")
             self.txt_3fx.delete("1.0", "end")
             if cands_3fx:
-                lines = ["ID     CHG  HEX DATA"]
+                lines = [f"{'ID':<7} {'CHG':>4}  {'LAST_MS':>10}  HEX DATA"]
                 for cid in sorted(cands_3fx):
-                    hx, chg, _ts = cands_3fx[cid]
-                    lines.append(f"0x{cid:03X} {chg:4d}  {hx}")
+                    hx, chg, ts_ms = cands_3fx[cid]
+                    lines.append(f"0x{cid:03X}  {chg:4d}  {str(ts_ms):>10}  {hx}")
                 self.txt_3fx.insert("1.0", "\n".join(lines))
             else:
                 self.txt_3fx.insert("1.0", "No 0x3F0–0x3FF frames seen yet.")
