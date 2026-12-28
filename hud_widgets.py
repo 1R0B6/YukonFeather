@@ -384,6 +384,34 @@ def _center_geometry(root, width: int, height: int) -> str:
     return f"{width}x{height}+{pos_x}+{pos_y}"
 
 
+def _safe_grab(win, tries: int = 10) -> None:
+    """Brings a Toplevel above fullscreen windows and grabs focus once viewable."""
+    import tkinter as tk
+
+    try:
+        win.attributes("-topmost", True)
+        win.lift()
+    except tk.TclError:
+        pass
+
+    def _apply(left: int) -> None:
+        try:
+            if not win.winfo_exists():
+                return
+            if not win.winfo_viewable():
+                if left > 0:
+                    win.after(30, lambda: _apply(left - 1))
+                return
+            win.attributes("-topmost", True)
+            win.lift()
+            win.grab_set()
+            win.focus_force()
+        except tk.TclError:
+            pass
+
+    win.after(20, lambda: _apply(tries))
+
+
 def open_sw_update_dialog(
     root,
     controller: LoggerController,
@@ -402,9 +430,7 @@ def open_sw_update_dialog(
     modal.geometry(_center_geometry(root, modal_w, modal_h))
     modal.configure(bg=BG_CARD)
     modal.transient(root)
-    modal.lift()
-    modal.grab_set()
-    modal.focus_force()
+    _safe_grab(modal)
 
     tk.Label(
         modal,
@@ -551,8 +577,7 @@ def open_sw_update_dialog(
             return
         existing = confirm_ref[0]
         if existing is not None and existing.winfo_exists():
-            existing.lift()
-            existing.focus_force()
+            _safe_grab(existing)
             return
 
         cw, ch = 460, 220
@@ -562,9 +587,7 @@ def open_sw_update_dialog(
         cmodal.geometry(_center_geometry(modal, cw, ch))
         cmodal.configure(bg=BG_CARD)
         cmodal.transient(modal)
-        cmodal.lift()
-        cmodal.grab_set()
-        cmodal.focus_force()
+        _safe_grab(cmodal)
 
         tk.Frame(cmodal, bg=ACCENT_RED, height=3).pack(fill="x", side="top")
         tk.Label(
@@ -596,8 +619,7 @@ def open_sw_update_dialog(
             except tk.TclError:
                 pass
             if modal.winfo_exists():
-                modal.grab_set()
-                modal.focus_force()
+                _safe_grab(modal)
 
         def execute_shutdown() -> None:
             if controller.fw_update_active.is_set():
