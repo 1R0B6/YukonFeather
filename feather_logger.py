@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """YukonFeather Raspberry Pi logger and full-screen 7-inch HUD.
 
-Version: V0.1.2
+Version: V0.1.2.1
 Features:
-  - Full-screen startup by default (F11 / Esc toggles fullscreen)
+  - Full-screen startup by default (F11 / Esc toggles fullscreen; post-map re-assert for RPi WMs)
   - Consolidated single Sensors tab via hud_widgets.SensorsTab
   - Working Stop button with explicit user-stop latch (prevents auto-reconnect)
   - Working SW Update button with confirmation pop-up and live curl/bossac dialog
@@ -34,8 +34,8 @@ from typing import Any, Optional
 import config
 import fw_updater
 
-APP_VERSION = config.APP_VERSION
-FILE_VERSION = "0.1.2"
+FILE_VERSION = "0.1.2.1"
+APP_VERSION = FILE_VERSION
 
 try:
     import serial
@@ -498,20 +498,39 @@ def run_gui(engine: LoggerEngine, fullscreen: bool = True) -> None:
     root = tk.Tk()
     root.title(f"YukonFeather V{APP_VERSION}")
     root.configure(bg=C["bg"])
-    root.geometry(f"{config.SCREEN_WIDTH}x{config.SCREEN_HEIGHT}")
+    def _get_screen_geometry() -> str:
+        sw = max(config.SCREEN_WIDTH, root.winfo_screenwidth())
+        sh = max(config.SCREEN_HEIGHT, root.winfo_screenheight())
+        return f"{sw}x{sh}+0+0"
+
+    if fullscreen:
+        root.geometry(_get_screen_geometry())
+    else:
+        root.geometry(f"{config.SCREEN_WIDTH}x{config.SCREEN_HEIGHT}")
+    root.resizable(True, True)
 
     fs_state = {"on": fullscreen}
-    root.attributes("-fullscreen", fs_state["on"])
+
+    def apply_fullscreen(on: bool) -> None:
+        fs_state["on"] = on
+        if on:
+            root.geometry(_get_screen_geometry())
+            try:
+                root.attributes("-fullscreen", True)
+            except tk.TclError:
+                pass
+        else:
+            try:
+                root.attributes("-fullscreen", False)
+            except tk.TclError:
+                pass
+            root.geometry(f"{config.SCREEN_WIDTH}x{config.SCREEN_HEIGHT}")
 
     def toggle_fullscreen(_event=None) -> None:
-        fs_state["on"] = not fs_state["on"]
-        root.attributes("-fullscreen", fs_state["on"])
+        apply_fullscreen(not fs_state["on"])
 
     root.bind("<F11>", toggle_fullscreen)
-    root.bind(
-        "<Escape>",
-        lambda _e: root.attributes("-fullscreen", False) or fs_state.__setitem__("on", False),
-    )
+    root.bind("<Escape>", lambda _e: apply_fullscreen(False))
 
     # --- Top Status & Controls Bar ---
     topbar = tk.Frame(
@@ -815,6 +834,30 @@ def run_gui(engine: LoggerEngine, fullscreen: bool = True) -> None:
 
     _setup_sleepy_pi_watcher(lambda: root.after(0, perform_pi_shutdown))
     root.protocol("WM_DELETE_WINDOW", on_window_close)
+    root.update_idletasks()
+    if fullscreen:
+        apply_fullscreen(True)
+
+        def _reassert_fullscreen() -> None:
+            if fs_state["on"]:
+                try:
+                    root.attributes("-fullscreen", True)
+                except tk.TclError:
+                    pass
+
+        def _verify_fullscreen() -> None:
+            if not fs_state["on"]:
+                return
+            try:
+                is_fs = bool(root.attributes("-fullscreen"))
+            except tk.TclError:
+                is_fs = False
+            if not is_fs:
+                apply_fullscreen(True)
+
+        root.after(150, _reassert_fullscreen)
+        root.after(450, _verify_fullscreen)
+
     root.after(config.UI_REFRESH_MS, refresh_ui)
     root.mainloop()
 
