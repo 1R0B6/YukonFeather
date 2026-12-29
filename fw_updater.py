@@ -1,596 +1,420 @@
-#!/usr/bin/env python3
-"""
-fw_updater.py
-OTA software download (curl from raw GitHub URLs), staged all-or-nothing
-validation and atomic commit with rollback for all 10 Python modules plus
-YukonFeather.bin, 1200-baud bootloader reset, bossac flashing for
-Feather M4 CAN (ATSAME51J19A), and post-flash UART reconnection workflow.
+"""YukonFeather firmware and Python OTA updater.
 
-Version: V0.1.2
+Simple curl + bossac flow matching manual terminal execution:
+  1. Download Python modules and firmware file from GitHub to Desktop via curl
+  2. Validate downloaded Python syntax and firmware binary
+  3. Invoke disconnect callback (sends LOG_OFF and releases serial port)
+  4. Flash Adafruit Feather M4 CAN via 1200-baud bootloader reset + bossac
+  5. Back up & replace Python files, then invoke reconnect callback (LOG_ON)
+
+Can be imported by feather_logger.py or run directly from a terminal:
+  python3 fw_updater.py --dry-run
+  python3 fw_updater.py --download-only
+  python3 fw_updater.py --flash-only --fw-file ~/Desktop/YukonFeather_update/YukonFeather.bin
 """
 
 from __future__ import annotations
 
-import os
-import py_compile
-import re
+import argparse
+import ast
 import shutil
-import struct
 import subprocess
-import tempfile
+import sys
 import time
+from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import Callable, Optional
 
-import serial
-import serial.tools.list_ports
+import config
 
-from config import (
-    ADAFRUIT_VID,
-    BOOTLOADER_WAIT_SEC,
-    BOSSAC_BIN,
-    BOSSAC_OFFSET,
-    BOSSAC_PORT_BASENAME_ONLY,
-    BOSSAC_TIMEOUT_SEC,
-    CURL_BIN,
-    CURL_CONNECT_TIMEOUT_SEC,
-    CURL_MAX_TIME_SEC,
-    FEATHER_APP_START_ADDR,
-    FEATHER_FLASH_END_ADDR,
-    FEATHER_MAX_BIN_BYTES,
-    FEATHER_MIN_BIN_BYTES,
-    FEATHER_RAM_END_ADDR,
-    FEATHER_RAM_START_ADDR,
-    FW_BIN_NAME,
-    FW_BIN_URL,
-    PYTHON_EXECUTABLE_FILES,
-    PYTHON_MIN_FILE_BYTES,
-    PYTHON_UPDATE_URLS,
-    UART_ACK_WAIT_SEC,
-    UART_RECONNECT_WAIT_SEC,
-    UPDATE_TARGET_DIR,
-)
-from hardware_io import find_adafruit_port_info
-from utils import chown_for_sudo_user, is_os_shutdown_requested, is_stopping
+FILE_VERSION = "0.1.2"
 
-if TYPE_CHECKING:
-    from logger_controller import LoggerController
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:
+    serial = None
+    list_ports = None
 
-__version__ = "0.1.2"
-VERSION_TAG = "V0.1.2"
-
-_GITHUB_BLOB_RE = re.compile(
-    r"^https://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$"
-)
+LogCallback = Callable[[str], None]
+StatusCallback = Callable[[str], None]
+HookCallback = Callable[[], None]
 
 
-def normalize_github_raw_url(url: str) -> str:
-    """Converts github.com/.../blob/... links to raw.githubusercontent.com URLs."""
-    cleaned = url.strip()
-    match = _GITHUB_BLOB_RE.match(cleaned)
-    if match:
-        owner, repo, branch, rel_path = match.groups()
-        return f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{rel_path}"
-    return cleaned
+def _emit(msg: str, log_cb: Optional[LogCallback]) -> None:
+    if log_cb:
+        log_cb(msg)
+    else:
+        print(msg, flush=True)
 
 
-def touch_1200_baud_reset(port_name: str) -> None:
-    """Triggers Arduino/Adafruit SAMD51/SAME51 USB CDC bootloader reset."""
-    ser = None
-    try:
-        ser = serial.Serial(port=port_name, baudrate=1200, timeout=0.5)
-        ser.dtr = False
-        time.sleep(0.05)
-    except (serial.SerialException, OSError):
-        pass  # Disconnect during reset is expected
-    finally:
-        if ser is not None:
-            try:
-                ser.close()
-            except OSError:
-                pass
+def _status(msg: str, status_cb: Optional[StatusCallback]) -> None:
+    if status_cb:
+        status_cb(msg)
 
 
-def find_bootloader_port(
-    old_port: Optional[str],
-    old_pid: Optional[int],
-    existing_other_ports: set[tuple[str, Optional[int]]],
-    timeout_sec: float = BOOTLOADER_WAIT_SEC,
-) -> Optional[str]:
-    deadline = time.monotonic() + timeout_sec
-    saw_disconnect = (old_port is None)
-    while time.monotonic() < deadline and not is_stopping():
-        matches = [
-            p for p in serial.tools.list_ports.comports()
-            if p.vid == ADAFRUIT_VID and (p.device, p.pid) not in existing_other_ports
-        ]
-        if old_port is not None:
-            still_old = any(p.device == old_port and p.pid == old_pid for p in matches)
-            if not still_old:
-                saw_disconnect = True
-        for p in matches:
-            if p.device != old_port or p.pid != old_pid or saw_disconnect:
-                time.sleep(0.5)  # Allow kernel to bind ttyACM node cleanly
-                return p.device
-        time.sleep(0.15)
+def _run_cmd(
+    cmd: list[str],
+    log_cb: Optional[LogCallback],
+    timeout: int = 120,
+    dry_run: bool = False,
+) -> subprocess.CompletedProcess:
+    _emit("$ " + " ".join(cmd), log_cb)
+    if dry_run:
+        return subprocess.CompletedProcess(cmd, 0, stdout="(dry-run)", stderr="")
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if proc.stdout:
+        for line in proc.stdout.strip().splitlines():
+            _emit(f"  {line}", log_cb)
+    if proc.stderr:
+        for line in proc.stderr.strip().splitlines():
+            _emit(f"  {line}", log_cb)
+    return proc
+
+
+def detect_feather_port(preferred_port: Optional[str] = None) -> Optional[str]:
+    """Return the Feather M4 CAN serial device path, or None if not found."""
+    if preferred_port:
+        return preferred_port
+    if list_ports is None:
+        for candidate in ("/dev/ttyACM0", "/dev/ttyACM1"):
+            if Path(candidate).exists():
+                return candidate
+        return None
+    ports = list(list_ports.comports())
+    for p in ports:
+        if p.vid == config.ADAFRUIT_USB_VID:
+            return p.device
+    for p in ports:
+        desc = f"{p.description or ''} {p.manufacturer or ''}".lower()
+        if "feather" in desc or "adafruit" in desc or "same51" in desc:
+            return p.device
+    for p in ports:
+        if p.device.startswith("/dev/ttyACM"):
+            return p.device
     return None
 
 
-def detect_network_state() -> tuple[bool, str]:
-    """Returns (has_link, description). Checks Wi-Fi (wl*) first, then wired/USB."""
-    net_dir = Path("/sys/class/net")
-    if not net_dir.is_dir():
-        return True, "network state unknown"
-    wifi_up: list[str] = []
-    other_up: list[str] = []
-    for iface in sorted(net_dir.iterdir()):
-        name = iface.name
-        if name == "lo":
-            continue
-        state_file = iface / "operstate"
-        try:
-            oper = state_file.read_text(encoding="utf-8").strip().lower()
-        except OSError:
-            continue
-        if oper == "up":
-            if name.startswith(("wlan", "wl")):
-                wifi_up.append(name)
-            elif name.startswith(("eth", "en", "usb")):
-                other_up.append(name)
-    if wifi_up:
-        return True, f"Wi-Fi link up ({', '.join(wifi_up)})"
-    if other_up:
-        return True, f"Network link up ({', '.join(other_up)})"
-    return False, "No active Wi-Fi/network interface"
-
-
-def validate_feather_bin(path: Path) -> tuple[bool, str]:
-    """Sanity-checks size, HTML/JSON guard, and SAME51J19A Cortex-M4 vector table."""
-    try:
-        size = path.stat().st_size
-        if size < FEATHER_MIN_BIN_BYTES:
-            return False, f"File too small ({size} bytes)."
-        if size > FEATHER_MAX_BIN_BYTES:
-            return False, f"File too large for Feather M4 CAN ({size:,} bytes > {FEATHER_MAX_BIN_BYTES:,})."
-        with open(path, "rb") as f:
-            head = f.read(64)
-    except OSError as exc:
-        return False, f"Could not read binary: {exc}"
-
-    lead = head.lstrip().lower()
-    if lead.startswith((b"<!doctype", b"<html", b"<head", b"{")):
-        return False, "Downloaded file looks like HTML/JSON, not raw firmware .bin (check raw GitHub URL)."
-
-    if len(head) < 8:
-        return False, "Binary header truncated."
-    sp, reset_vec = struct.unpack("<II", head[:8])
-    if not (FEATHER_RAM_START_ADDR <= sp <= FEATHER_RAM_END_ADDR and (sp & 0x3) == 0):
-        return False, f"Unexpected stack pointer 0x{sp:08X} (not a valid Feather M4 .bin)."
-    if not (FEATHER_APP_START_ADDR <= reset_vec < FEATHER_FLASH_END_ADDR and (reset_vec & 1) == 1):
-        return False, (
-            f"Unexpected reset vector 0x{reset_vec:08X} "
-            f"(expected odd Thumb address in 0x{FEATHER_APP_START_ADDR:08X}–0x{FEATHER_FLASH_END_ADDR - 1:08X})."
-        )
-    return True, f"Valid Feather M4 binary ({size:,} bytes, SP=0x{sp:08X}, RST=0x{reset_vec:08X})."
-
-
-def validate_python_script(path: Path) -> tuple[bool, str]:
-    """Checks non-empty, not HTML/JSON, and valid Python syntax without littering __pycache__."""
-    try:
-        size = path.stat().st_size
-        if size < PYTHON_MIN_FILE_BYTES:
-            return False, f"Python file too small ({size} bytes)."
-        with open(path, "rb") as f:
-            head = f.read(64)
-    except OSError as exc:
-        return False, f"Could not read script: {exc}"
-
-    lead = head.lstrip().lower()
-    if lead.startswith((b"<!doctype", b"<html", b"<head", b"{")):
-        return False, "Downloaded file looks like HTML/JSON, not Python (check raw GitHub URL)."
-
-    tmp_pyc = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".pyc", delete=False) as tf:
-            tmp_pyc = tf.name
-        py_compile.compile(str(path), cfile=tmp_pyc, doraise=True)
-    except py_compile.PyCompileError as exc:
-        return False, f"Python syntax check failed: {exc}"
-    finally:
-        if tmp_pyc:
-            try:
-                os.unlink(tmp_pyc)
-            except OSError:
-                pass
-    return True, f"Valid Python script ({size:,} bytes)."
-
-
-def _curl_download_to_path(
+def download_file_curl(
     url: str,
-    staged_path: Path,
-    validator: Callable[[Path], tuple[bool, str]],
-    emit: Callable[[str], None],
-    label: str,
-) -> tuple[str, str]:
-    """
-    Downloads `url` (normalizing GitHub /blob/ links to raw URLs) to `staged_path`
-    via `curl` and validates the downloaded file in place.
-    Returns (status, message) where status is "OK", "OFFLINE", or "ERROR".
-    """
-    curl_bin = shutil.which(CURL_BIN) or (CURL_BIN if os.path.isfile(CURL_BIN) else None)
-    if not curl_bin:
-        return "ERROR", "`curl` not found on PATH."
-
-    raw_url = normalize_github_raw_url(url)
-    try:
-        cmd = [
-            curl_bin,
-            "-fsSL",
-            "-H", "Cache-Control: no-cache",
-            "--retry", "2",
-            "--retry-delay", "1",
-            "--connect-timeout", str(CURL_CONNECT_TIMEOUT_SEC),
-            "--max-time", str(CURL_MAX_TIME_SEC),
-            "-o", str(staged_path),
-            raw_url,
-        ]
-        emit(f"curl -> {label}")
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=CURL_MAX_TIME_SEC + 15,
-            check=False,
-        )
-        if res.returncode != 0:
-            err_txt = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
-            if res.returncode in (6, 7, 28):
-                return "OFFLINE", f"Unreachable ({err_txt})"
-            return "ERROR", f"curl failed (code {res.returncode}): {err_txt}"
-
-        valid, vmsg = validator(staged_path)
-        if not valid:
-            return "ERROR", vmsg
-
-        return "OK", vmsg
-    except subprocess.TimeoutExpired:
-        return "OFFLINE", f"curl timed out downloading {raw_url}"
-    except Exception as exc:
-        return "ERROR", f"Download error: {exc}"
-
-
-def curl_download_file(
-    url: str,
-    dest_path: Path,
-    validator: Callable[[Path], tuple[bool, str]],
-    mode: int,
-    emit: Callable[[str], None],
-) -> tuple[str, str]:
-    """
-    Downloads `url` via `curl` to a temp file in `dest_path.parent`, validates it,
-    then atomically replaces `dest_path`.
-    Returns (status, message) where status is "OK", "OFFLINE", or "ERROR".
-    """
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=dest_path.parent,
-            prefix=f".{dest_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tf:
-            tmp_path = Path(tf.name)
-
-        status, msg = _curl_download_to_path(url, tmp_path, validator, emit, dest_path.name)
-        if status != "OK":
-            return status, msg
-
-        os.chmod(tmp_path, mode)
-        chown_for_sudo_user(tmp_path)
-        os.replace(tmp_path, dest_path)
-        tmp_path = None
-        return "OK", f"Saved {dest_path} — {msg}"
-    except Exception as exc:
-        return "ERROR", f"Download error: {exc}"
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-
-
-def _commit_staged_bundle(
-    staged_items: list[tuple[str, Path, int]],
-    target_dir: Path,
-    backup_dir: Path,
-) -> tuple[bool, str]:
-    """
-    Atomically installs all staged files into `target_dir` with full rollback
-    if any replace step fails.
-    """
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    replaced: list[tuple[Path, Optional[Path]]] = []
-    try:
-        for name, staged_path, mode in staged_items:
-            dest_path = target_dir / name
-            backup_path: Optional[Path] = None
-            if dest_path.exists():
-                backup_path = backup_dir / name
-                shutil.copy2(dest_path, backup_path)
-
-            os.chmod(staged_path, mode)
-            chown_for_sudo_user(staged_path)
-            os.replace(staged_path, dest_path)
-            replaced.append((dest_path, backup_path))
-        return True, f"Committed {len(replaced)} file(s) to {target_dir}."
-    except Exception as exc:
-        rollback_errors: list[str] = []
-        for dest_path, backup_path in reversed(replaced):
-            try:
-                if backup_path is not None and backup_path.exists():
-                    os.replace(backup_path, dest_path)
-                    chown_for_sudo_user(dest_path)
-                elif dest_path.exists():
-                    dest_path.unlink()
-            except OSError as rb_exc:
-                rollback_errors.append(f"{dest_path.name}: {rb_exc}")
-        if rollback_errors:
-            return False, f"Commit failed ({exc}); rollback issues: {'; '.join(rollback_errors)}"
-        return False, f"Commit failed ({exc}); all previous files restored."
-
-
-def run_feather_fw_update(
-    controller: LoggerController,
-    emit: Callable[[str], None],
-    result_info: Optional[dict] = None,
+    dest: Path,
+    log_cb: Optional[LogCallback] = None,
+    dry_run: bool = False,
 ) -> bool:
-    """
-    Runs in a worker thread:
-      1. If connected to Wi-Fi/network, stages all 10 Python modules and
-         YukonFeather.bin from raw GitHub URLs via curl into a temporary folder
-         on UPDATE_TARGET_DIR (~/Desktop), validates every file, and atomically
-         commits the complete bundle with rollback on error (all-or-nothing).
-         Clears __pycache__ after Python replacement so Restart Logger loads fresh code.
-      2. Validates local YukonFeather.bin and bossac.
-      3. Pauses UART logger (sends LOG_OFF & closes port).
-      4. Triggers 1200-baud bootloader reset and flashes YukonFeather.bin via bossac.
-      5. Resets UART connection, sends LOG_ON + active VIEW, and waits for ack.
-    """
-    if result_info is not None:
-        result_info.setdefault("py_updated", False)
-        result_info.setdefault("py_updated_count", 0)
-        result_info.setdefault("fw_flashed", False)
-        result_info.setdefault("py_failed", [])
-
-    if is_os_shutdown_requested():
-        emit("ABORTED: System shutdown is active.")
+    """Download a single URL to dest using curl."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "curl",
+        "-fsSL",
+        "--max-time",
+        str(config.CURL_TIMEOUT_SEC),
+        "-o",
+        str(dest),
+        url,
+    ]
+    res = _run_cmd(cmd, log_cb, timeout=config.CURL_TIMEOUT_SEC + 10, dry_run=dry_run)
+    if res.returncode != 0:
+        _emit(f"[ERROR] curl failed ({res.returncode}) for {url}", log_cb)
         return False
+    return True
 
-    target_dir = Path(UPDATE_TARGET_DIR)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    bin_path = target_dir / FW_BIN_NAME
 
-    running_dir = Path(__file__).resolve().parent
-    if running_dir != target_dir.resolve():
-        emit(f"Note: Running from {running_dir}; OTA downloads target {target_dir}.")
-
-    # --- Step 1: Stage & validate all 10 Python modules + YukonFeather.bin ---
-    has_net, net_desc = detect_network_state()
-    emit(f"Network check: {net_desc}")
-
-    offline = not has_net
-    py_updated = False
-    if has_net:
-        stage_dir = Path(tempfile.mkdtemp(dir=target_dir, prefix=".yukon_ota_"))
-        try:
-            staged_py: list[tuple[str, Path, int]] = []
-            failed_py: list[str] = []
-            total_py = len(PYTHON_UPDATE_URLS)
-            emit(f"Downloading {total_py} Python modules + {FW_BIN_NAME} into staging folder...")
-
-            for name, url in PYTHON_UPDATE_URLS.items():
-                if is_os_shutdown_requested() or is_stopping():
-                    emit("ABORTED: Stop/shutdown requested during download; no files replaced.")
-                    return False
-
-                staged_path = stage_dir / name
-                mode = 0o755 if name in PYTHON_EXECUTABLE_FILES else 0o644
-                status, msg = _curl_download_to_path(
-                    url, staged_path, validate_python_script, emit, name
-                )
-                if status == "OK":
-                    staged_py.append((name, staged_path, mode))
-                    emit(f"  OK ({len(staged_py)}/{total_py}): {name} — {msg}")
-                elif status == "OFFLINE":
-                    if not staged_py and not failed_py:
-                        offline = True
-                        emit(f"OFFLINE: {msg} — skipping GitHub downloads; checking local Desktop .bin.")
-                        break
-                    emit(f"ABORTED ({name}): Connection dropped mid-update ({msg}).")
-                    emit("No Python files were replaced (all-or-nothing safeguard).")
-                    return False
-                else:
-                    failed_py.append(f"{name}: {msg}")
-                    emit(f"  ERROR ({name}): {msg}")
-
-            if failed_py:
-                if result_info is not None:
-                    result_info["py_failed"] = list(failed_py)
-                emit(
-                    f"ABORTED: {len(failed_py)} Python file(s) failed validation/download; "
-                    "NO files were replaced and firmware flash was skipped."
-                )
-                return False
-
-            if not offline:
-                if is_os_shutdown_requested() or is_stopping():
-                    emit("ABORTED: Stop/shutdown requested before firmware download; no files replaced.")
-                    return False
-
-                staged_bin = stage_dir / FW_BIN_NAME
-                bin_status, bin_msg = _curl_download_to_path(
-                    FW_BIN_URL, staged_bin, validate_feather_bin, emit, FW_BIN_NAME
-                )
-                if bin_status == "OK":
-                    emit(f"  OK: {FW_BIN_NAME} — {bin_msg}")
-                elif bin_status == "OFFLINE":
-                    emit(f"ABORTED ({FW_BIN_NAME}): {bin_msg}")
-                    emit("No Python files were replaced so Pi code and firmware stay in sync.")
-                    return False
-                else:
-                    emit(f"ERROR ({FW_BIN_NAME}): {bin_msg}")
-                    emit("ABORTED: No Python files were replaced and firmware flash was skipped.")
-                    return False
-
-                if is_os_shutdown_requested() or is_stopping():
-                    emit("ABORTED: Stop/shutdown requested before commit; no files replaced.")
-                    return False
-
-                commit_items = [*staged_py, (FW_BIN_NAME, staged_bin, 0o644)]
-                backup_dir = stage_dir / "_backup"
-                committed, commit_msg = _commit_staged_bundle(commit_items, target_dir, backup_dir)
-                if not committed:
-                    emit(f"ABORTED: {commit_msg}")
-                    return False
-
-                pycache_dir = target_dir / "__pycache__"
-                if pycache_dir.is_dir():
-                    shutil.rmtree(pycache_dir, ignore_errors=True)
-
-                py_updated = True
-                if result_info is not None:
-                    result_info["py_updated"] = True
-                    result_info["py_updated_count"] = len(staged_py)
-                emit(f"OK: Updated all {len(staged_py)} Python modules + {FW_BIN_NAME} in {target_dir}.")
-                emit("Note: Tap 'Restart Logger' after flashing completes to reload updated modules.")
-        finally:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-    else:
-        emit("Offline — skipping GitHub download; checking local Desktop firmware...")
-
-    # --- Step 2: Validate local .bin and bossac before touching UART ---
-    if not bin_path.is_file():
-        emit(
-            f"ERROR: {bin_path} not found.\n"
-            f"Connect to Wi-Fi or copy {FW_BIN_NAME} to {target_dir} and retry."
-        )
-        if py_updated:
-            emit(f"Note: Python modules remain updated in {target_dir}; tap 'Restart Logger' to reload.")
+def validate_python_file(path: Path, log_cb: Optional[LogCallback] = None) -> bool:
+    """Verify downloaded Python file is non-empty and parses cleanly."""
+    if not path.is_file() or path.stat().st_size == 0:
+        _emit(f"[ERROR] Missing or empty file: {path}", log_cb)
         return False
-
-    valid_bin, vbin_msg = validate_feather_bin(bin_path)
-    if not valid_bin:
-        emit(f"ERROR: Local {bin_path.name} failed validation: {vbin_msg}")
-        if py_updated:
-            emit(f"Note: Python modules remain updated in {target_dir}; tap 'Restart Logger' to reload.")
-        return False
-    emit(f"Firmware ready: {vbin_msg}")
-
-    bossac_bin = shutil.which(BOSSAC_BIN) or (BOSSAC_BIN if os.path.isfile(BOSSAC_BIN) else None)
-    if not bossac_bin:
-        emit(
-            "ERROR: `bossac` not found on PATH.\n"
-            "Install a SAMD51/SAME51-capable bossac (1.8+/1.9.x) and retry."
-        )
-        if py_updated:
-            emit(f"Note: Python modules remain updated in {target_dir}; tap 'Restart Logger' to reload.")
-        return False
-
-    # --- Step 3: Pause UART, reset into bootloader, flash with bossac ---
-    controller.log_sys_event(f"cmd=SW_UPDATE;state=START;file={bin_path.name}")
-    gen_before = controller.get_connect_gen()
-    paused = False
-    ok = False
     try:
-        emit("Sending LOG_OFF and releasing serial port...")
-        paused = controller.pause_for_fw_update(timeout=4.0)
-        if not paused:
-            emit("ERROR: Serial thread did not release port in time.")
+        src = path.read_text(encoding="utf-8")
+        if src.lstrip().startswith(("<!DOCTYPE", "<html", "404: Not Found")):
+            _emit(f"[ERROR] Downloaded HTML/404 instead of Python: {path.name}", log_cb)
             return False
+        ast.parse(src, filename=str(path))
+    except (UnicodeDecodeError, SyntaxError) as exc:
+        _emit(f"[ERROR] Syntax check failed for {path.name}: {exc}", log_cb)
+        return False
+    return True
 
-        port_info = find_adafruit_port_info()
-        if port_info is None:
-            emit("ERROR: No Feather M4 (VID 0x239A) detected on USB.")
-            return False
 
-        old_port, old_pid = port_info.device, port_info.pid
-        existing_other_ports = {
-            (p.device, p.pid)
-            for p in serial.tools.list_ports.comports()
-            if p.vid == ADAFRUIT_VID and p.device != old_port
-        }
-
-        emit(f"Found {old_port} (PID=0x{(old_pid or 0):04X}). Triggering 1200-baud reset...")
-        touch_1200_baud_reset(old_port)
-
-        emit("Waiting for bootloader port to enumerate (double-tap Reset if needed)...")
-        boot_port = find_bootloader_port(
-            old_port, old_pid, existing_other_ports, timeout_sec=BOOTLOADER_WAIT_SEC
+def validate_firmware_bin(path: Path, log_cb: Optional[LogCallback] = None) -> bool:
+    """Basic sanity check that a .bin firmware file is binary and non-trivial."""
+    if not path.is_file():
+        _emit(f"[ERROR] Firmware binary missing: {path}", log_cb)
+        return False
+    size = path.stat().st_size
+    if size < 1024:
+        _emit(f"[ERROR] Firmware binary suspiciously small ({size} bytes): {path}", log_cb)
+        return False
+    head = path.read_bytes()[:64].lstrip()
+    if head.startswith((b"<!DOC", b"<html", b"404:")):
+        _emit(f"[ERROR] Firmware download appears to be HTML/404 text: {path}", log_cb)
+        return False
+    if head.startswith(b":") and path.suffix.lower() == ".bin":
+        _emit(
+            f"[ERROR] {path.name} looks like Intel HEX text, not raw binary. "
+            "bossac requires a raw .bin file.",
+            log_cb,
         )
-        if not boot_port:
-            emit("ERROR: Bootloader port did not appear. Try double-tapping Reset on Feather.")
-            return False
+        return False
+    _emit(f"[OK] Firmware binary validated: {path.name} ({size} bytes)", log_cb)
+    return True
 
-        port_arg = os.path.basename(boot_port) if BOSSAC_PORT_BASENAME_ONLY else boot_port
-        cmd = [
-            bossac_bin,
-            "-i",
-            "-d",
-            f"--port={port_arg}",
-            "-U",
-            "-i",
-            f"--offset={BOSSAC_OFFSET}",
-            "-w",
-            "-v",
-            str(bin_path),
-            "-R",
-        ]
-        emit("Flashing: " + " ".join(cmd))
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=BOSSAC_TIMEOUT_SEC,
-            check=False,
+
+def convert_hex_to_bin(
+    hex_path: Path,
+    bin_path: Path,
+    log_cb: Optional[LogCallback] = None,
+    dry_run: bool = False,
+) -> bool:
+    """Convert Intel HEX (.hex) to raw binary (.bin) if objcopy is installed."""
+    objcopy = shutil.which("arm-none-eabi-objcopy") or shutil.which("objcopy")
+    if not objcopy:
+        _emit(
+            "[ERROR] Repo provided .hex only, and arm-none-eabi-objcopy / objcopy "
+            "is not installed. Upload YukonFeather.bin to GitHub or install binutils-arm-none-eabi.",
+            log_cb,
         )
-        if res.stdout:
-            emit(res.stdout.strip())
-        if res.stderr:
-            emit(res.stderr.strip())
+        return False
+    cmd = [objcopy, "-I", "ihex", "-O", "binary", str(hex_path), str(bin_path)]
+    res = _run_cmd(cmd, log_cb, timeout=30, dry_run=dry_run)
+    return res.returncode == 0
 
-        if res.returncode == 0:
-            emit("SUCCESS: Feather M4 flashed and rebooted.")
-            ok = True
-            if result_info is not None:
-                result_info["fw_flashed"] = True
-            time.sleep(1.5)
-        else:
-            emit(f"FAILED: bossac exited with code {res.returncode}.")
-    except subprocess.TimeoutExpired:
-        emit(f"FAILED: bossac timed out after {BOSSAC_TIMEOUT_SEC} s.")
+
+def touch_1200_baud(
+    port: str,
+    log_cb: Optional[LogCallback] = None,
+    dry_run: bool = False,
+) -> None:
+    """Trigger Adafruit SAMD/SAME51 UF2/BOSSA bootloader with a 1200-baud open/close."""
+    _emit(f"[INFO] Triggering 1200-baud bootloader reset on {port}", log_cb)
+    if dry_run:
+        return
+    if serial is None:
+        raise RuntimeError("pyserial is required for 1200-baud bootloader reset.")
+    try:
+        with serial.Serial(port, baudrate=1200, timeout=0.5) as ser:
+            ser.dtr = False
+            time.sleep(0.1)
     except Exception as exc:
-        emit(f"FAILED: {exc}")
+        # Port drop during bootloader jump is normal on USB CDC
+        _emit(f"[INFO] 1200-baud touch returned (often expected on reset): {exc}", log_cb)
+    time.sleep(config.BOSSAC_BOOTLOADER_WAIT_SEC)
+
+
+def flash_feather_bossac(
+    bin_path: Path,
+    port: Optional[str] = None,
+    log_cb: Optional[LogCallback] = None,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    """Flash a raw .bin file to the Feather M4 CAN at the 16 KB bootloader offset."""
+    if not dry_run and shutil.which(config.BOSSAC_BIN) is None:
+        return False, f"'{config.BOSSAC_BIN}' not found in PATH."
+
+    current_port = detect_feather_port(port)
+    if not current_port and not dry_run:
+        return False, "No Feather M4 CAN serial port detected (/dev/ttyACM*)."
+
+    if current_port:
+        touch_1200_baud(current_port, log_cb=log_cb, dry_run=dry_run)
+
+    bl_port = detect_feather_port(None) or current_port or "/dev/ttyACM0"
+    port_name = Path(bl_port).name  # bossac expects ttyACM0 rather than /dev/ttyACM0
+
+    cmd = [
+        config.BOSSAC_BIN,
+        "-i",
+        "-d",
+        f"--port={port_name}",
+        "-U",
+        "-e",
+        "-w",
+        "-v",
+        f"--offset={config.BOSSAC_OFFSET}",
+        str(bin_path),
+        "-R",
+    ]
+    res = _run_cmd(cmd, log_cb, timeout=120, dry_run=dry_run)
+    if res.returncode != 0:
+        return False, f"bossac exited with code {res.returncode}."
+    if not dry_run:
+        time.sleep(config.BOSSAC_REBOOT_WAIT_SEC)
+    return True, "Firmware flashed and board reset."
+
+
+def backup_and_install_py_files(
+    stage_dir: Path,
+    py_files: list[str],
+    log_cb: Optional[LogCallback] = None,
+    dry_run: bool = False,
+) -> Path:
+    """Back up current Python files and replace them with validated staged copies."""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_dir = config.DESKTOP_DIR / f"{config.BACKUP_DIR_PREFIX}{stamp}"
+    _emit(f"[INFO] Backing up current files to {backup_dir}", log_cb)
+    if not dry_run:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+    for name in py_files:
+        src = stage_dir / name
+        dst = config.APP_DIR / name
+        if dst.is_file() and not dry_run:
+            shutil.copy2(dst, backup_dir / name)
+        _emit(f"[INFO] Installing {name} -> {dst}", log_cb)
+        if not dry_run:
+            shutil.copy2(src, dst)
+    return backup_dir
+
+
+def download_all(
+    stage_dir: Path,
+    py_files: list[str],
+    log_cb: Optional[LogCallback] = None,
+    dry_run: bool = False,
+) -> tuple[bool, Optional[Path], str]:
+    """Download all configured Python files and firmware file into stage_dir."""
+    if not dry_run:
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
+    failed = []
+    for name in py_files:
+        url = f"{config.GITHUB_RAW_BASE}/{name}"
+        dest = stage_dir / name
+        if not download_file_curl(url, dest, log_cb=log_cb, dry_run=dry_run):
+            failed.append(name)
+        elif not dry_run and not validate_python_file(dest, log_cb=log_cb):
+            failed.append(name)
+
+    if failed:
+        return False, None, f"Failed/invalid Python downloads: {', '.join(failed)}"
+
+    # Try raw .bin first (required by bossac); fall back to .hex + objcopy conversion
+    bin_dest = stage_dir / config.FIRMWARE_BIN_FILE
+    bin_url = f"{config.GITHUB_RAW_BASE}/{config.FIRMWARE_BIN_FILE}"
+    if download_file_curl(bin_url, bin_dest, log_cb=log_cb, dry_run=dry_run):
+        if dry_run or validate_firmware_bin(bin_dest, log_cb=log_cb):
+            return True, bin_dest, "All files downloaded and validated."
+
+    hex_dest = stage_dir / config.FIRMWARE_HEX_FILE
+    hex_url = f"{config.GITHUB_RAW_BASE}/{config.FIRMWARE_HEX_FILE}"
+    _emit(f"[INFO] Falling back to {config.FIRMWARE_HEX_FILE} and objcopy conversion...", log_cb)
+    if download_file_curl(hex_url, hex_dest, log_cb=log_cb, dry_run=dry_run):
+        if convert_hex_to_bin(hex_dest, bin_dest, log_cb=log_cb, dry_run=dry_run):
+            if dry_run or validate_firmware_bin(bin_dest, log_cb=log_cb):
+                return True, bin_dest, "Downloaded .hex, converted to .bin, and validated."
+
+    return (
+        False,
+        None,
+        f"Could not obtain valid firmware ({config.FIRMWARE_BIN_FILE} or {config.FIRMWARE_HEX_FILE}).",
+    )
+
+
+def run_update(
+    disconnect_cb: Optional[HookCallback] = None,
+    reconnect_cb: Optional[HookCallback] = None,
+    log_cb: Optional[LogCallback] = None,
+    status_cb: Optional[StatusCallback] = None,
+    port: Optional[str] = None,
+    stage_dir: Path = config.UPDATE_STAGE_DIR,
+    fw_file_override: Optional[Path] = None,
+    download_only: bool = False,
+    flash_only: bool = False,
+    skip_py_copy: bool = False,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    """Execute the end-to-end YukonFeather update sequence."""
+    py_files = config.get_update_python_files()
+    _emit(f"=== YukonFeather Updater v{FILE_VERSION} ===", log_cb)
+    _emit(f"Stage folder: {stage_dir}", log_cb)
+
+    fw_bin: Optional[Path] = fw_file_override
+
+    if not flash_only:
+        _status("Step 1/5: Downloading files from GitHub...", status_cb)
+        ok, downloaded_bin, msg = download_all(
+            stage_dir, py_files, log_cb=log_cb, dry_run=dry_run
+        )
+        if not ok:
+            _status("Update failed during download.", status_cb)
+            return False, msg
+        fw_bin = downloaded_bin
+        if download_only:
+            _status("Download and validation complete.", status_cb)
+            return True, msg
+    else:
+        if fw_bin is None:
+            fw_bin = stage_dir / config.FIRMWARE_BIN_FILE
+        if not dry_run and not validate_firmware_bin(fw_bin, log_cb=log_cb):
+            return False, f"Invalid firmware file: {fw_bin}"
+
+    assert fw_bin is not None
+    disconnected = False
+    try:
+        _status("Step 2/5: Pausing logger and disconnecting serial...", status_cb)
+        if disconnect_cb:
+            disconnect_cb()
+            disconnected = True
+        if not dry_run:
+            time.sleep(0.5)
+
+        _status("Step 3/5: Flashing Feather M4 CAN via bossac...", status_cb)
+        ok, flash_msg = flash_feather_bossac(
+            fw_bin, port=port, log_cb=log_cb, dry_run=dry_run
+        )
+        if not ok:
+            _status("Firmware flash failed.", status_cb)
+            return False, flash_msg
+
+        if not flash_only and not skip_py_copy:
+            _status("Step 4/5: Installing validated Python modules...", status_cb)
+            backup_and_install_py_files(
+                stage_dir, py_files, log_cb=log_cb, dry_run=dry_run
+            )
+        else:
+            _status("Step 4/5: Skipping Python file install.", status_cb)
+
+        return (
+            True,
+            "Update complete. Restart feather_logger.py if Python modules were updated.",
+        )
     finally:
-        # --- Step 4: Always reset UART connection and send LOG_ON ---
-        controller.log_sys_event(f"cmd=SW_UPDATE;state={'OK' if ok else 'FAIL'};file={bin_path.name}")
-        controller.state.reset_after_fw_update()
-        controller.resume_after_fw_update()
+        if reconnect_cb and (disconnected or flash_only):
+            _status("Step 5/5: Reconnecting serial and sending LOG_ON...", status_cb)
+            try:
+                reconnect_cb()
+            except Exception as exc:
+                _emit(f"[WARN] Reconnect hook error: {exc}", log_cb)
 
-        if paused and not is_stopping():
-            emit("Resetting UART connection and sending LOG_ON...")
-            new_port = controller.wait_for_uart_reconnect(gen_before, timeout_sec=UART_RECONNECT_WAIT_SEC)
-            if new_port:
-                emit(f"UART reconnected on {new_port} — sent LOG_ON and VIEW:{controller.get_active_view()}.")
-                if controller.wait_for_uart_ack(timeout_sec=UART_ACK_WAIT_SEC):
-                    emit("CONFIRMED: Feather acknowledged LOG_ON (uart=1).")
-                else:
-                    emit("Note: LOG_ON sent (awaiting STAT/SYS uart=1 acknowledgement).")
-            else:
-                emit("WARN: Timed out waiting for Feather UART to reconnect; background loop will keep retrying.")
 
-        if py_updated and not ok:
-            emit(f"Note: Python modules remain updated in {target_dir}; tap 'Restart Logger' to reload.")
+def _main() -> int:
+    parser = argparse.ArgumentParser(description="YukonFeather curl + bossac updater")
+    parser.add_argument("--port", default=None, help="Serial device (e.g. /dev/ttyACM0)")
+    parser.add_argument("--fw-file", type=Path, default=None, help="Local .bin firmware path")
+    parser.add_argument("--stage-dir", type=Path, default=config.UPDATE_STAGE_DIR)
+    parser.add_argument("--download-only", action="store_true")
+    parser.add_argument("--flash-only", action="store_true")
+    parser.add_argument("--skip-py-copy", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
 
-    return ok
+    ok, msg = run_update(
+        port=args.port,
+        stage_dir=args.stage_dir,
+        fw_file_override=args.fw_file,
+        download_only=args.download_only,
+        flash_only=args.flash_only,
+        skip_py_copy=args.skip_py_copy,
+        dry_run=args.dry_run,
+    )
+    print(f"\n[{'OK' if ok else 'FAIL'}] {msg}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
