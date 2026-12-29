@@ -1,783 +1,692 @@
-"""YukonFeather HUD widgets and consolidated single Sensors tab.
+#!/usr/bin/env python3
+"""
+hud_widgets.py
+Reusable Tkinter HUD styling helpers, cached widget updaters, card/pill
+factories, persistent (no-delete-all) Canvas chart/bar views tuned for
+Raspberry Pi 3, raw CAN log formatting/filtering, and the SW Update / System
+Power modal dialog.
 
-Consolidates SCD-30, INA228, LSM6DSOX, LIS3MDL, and Ultimate GPS V3 onto a
-balanced full-space layout tuned for a 7-inch (800x480) display:
-  - Emphasized Fahrenheit readouts with smaller Celsius directly beneath
-  - LSM6DSOX g-force bubble visual + gyro readout
-  - LIS3MDL magnetometer compass visual + raw uT readout
-  - SCD-30 and INA228 numeric readouts
-  - GPS fix, coordinates, speed, altitude, satellites, and timestamp
-  - Modal UpdateProgressDialog for live SW Update pop-ups and bossac logs
+Version: V0.1.2
 """
 
 from __future__ import annotations
 
-import math
-import tkinter as tk
-from tkinter import ttk
-from typing import Any, Optional
+import queue
+import threading
+from typing import TYPE_CHECKING, Any, Optional
 
-import config
+from config import (
+    ACCENT_AMBER,
+    ACCENT_BLUE,
+    ACCENT_CYAN,
+    ACCENT_GREEN,
+    ACCENT_MINT,
+    ACCENT_RED,
+    ACCENT_YELLOW,
+    BG_BAR,
+    BG_CARD,
+    BG_CARD_ALT,
+    BG_MAIN,
+    BG_WELL,
+    BORDER_SUBTLE,
+    FG_DIM,
+    FG_MUTED,
+    FG_TEXT,
+    FW_BIN_NAME,
+    GITHUB_RAW_BASE,
+    PYTHON_UPDATE_FILES,
+    SPARKLINE_POINTS,
+    UPDATE_TARGET_DIR,
+)
+from fw_updater import run_feather_fw_update
+from telemetry_state import FrameRecord
+from utils import is_os_shutdown_requested, request_os_shutdown, restart_requested
 
-FILE_VERSION = "0.1.2"
-C = config.COLORS
+if TYPE_CHECKING:
+    from logger_controller import LoggerController
+
+__version__ = "0.1.2"
+VERSION_TAG = "V0.1.2"
 
 
-def _to_float(val: Any) -> Optional[float]:
-    if val is None or val == "":
-        return None
+def apply_hud_style(root) -> None:
+    from tkinter import ttk
+
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure("TFrame", background=BG_MAIN)
+    style.configure("TNotebook", background=BG_MAIN, borderwidth=0, tabmargins=(4, 2, 4, 0))
+    style.configure(
+        "TNotebook.Tab",
+        background=BG_CARD_ALT,
+        foreground=FG_MUTED,
+        padding=(8, 8),
+        font=("DejaVu Sans", 9, "bold"),
+        borderwidth=0,
+    )
+    style.map(
+        "TNotebook.Tab",
+        background=[("selected", BG_CARD)],
+        foreground=[("selected", ACCENT_CYAN)],
+    )
+
+
+def make_card(parent, title: str, accent: str = BORDER_SUBTLE):
+    import tkinter as tk
+
+    outer = tk.Frame(parent, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
+    tk.Frame(outer, bg=accent, height=2).pack(fill="x", side="top")
+    if title:
+        tk.Label(
+            outer, text=title, bg=BG_CARD, fg=FG_MUTED,
+            font=("DejaVu Sans", 8, "bold"), anchor="w",
+        ).pack(fill="x", padx=8, pady=(4, 0))
+    body = tk.Frame(outer, bg=BG_CARD)
+    body.pack(fill="both", expand=True)
+    return outer, body
+
+
+def make_pill(parent, text: str, bg: str, fg: str):
+    import tkinter as tk
+
+    return tk.Label(
+        parent, text=text, bg=bg, fg=fg,
+        font=("DejaVu Sans Mono", 7, "bold"), padx=5, pady=3,
+    )
+
+
+def set_widget_cached(widget, cache: dict[str, Any], key: str, **kwargs) -> bool:
+    """Calls widget.config(**kwargs) only when kwargs differ from the cached state."""
+    sig = tuple(sorted(kwargs.items()))
+    if cache.get(key) == sig:
+        return False
+    cache[key] = sig
+    widget.config(**kwargs)
+    return True
+
+
+def set_item_cached(canvas, item_id, cache: dict[str, Any], key: str, **kwargs) -> bool:
+    """Calls canvas.itemconfig(item_id, **kwargs) only when kwargs differ from cached state."""
+    sig = tuple(sorted(kwargs.items()))
+    if cache.get(key) == sig:
+        return False
+    cache[key] = sig
+    canvas.itemconfig(item_id, **kwargs)
+    return True
+
+
+def format_raw_line(fr: FrameRecord) -> str:
+    if fr.row_type == "RX":
+        flags = ("E" if fr.ext == "1" else "S") + ("R" if fr.rtr == "1" else "D")
+        return f"{fr.ts_ms:>8} | {fr.id_str:<10} | {flags} {fr.dlc} | {fr.data_hex}\n"
+    return f"{fr.ts_ms:>8} | {fr.row_type:<10} |     | {fr.note}\n"
+
+
+def record_matches(fr: FrameRecord, flt: str, show_non_can: bool) -> bool:
+    if not show_non_can and fr.row_type in ("SYS", "STAT", "SCD"):
+        return False
+    if flt and flt not in fr.id_str.upper() and flt not in fr.note.upper() and flt not in fr.row_type:
+        return False
+    return True
+
+
+def _split_segments(vals, v_min: float, v_max: float, pad_l: float, pad_t: float, pw: float, ph: float):
+    """Converts a value sequence (possibly containing None gaps) into flat coord lists."""
+    denom_x = max(1, SPARKLINE_POINTS - 1)
+    span_v = v_max - v_min
+    segments: list[list[float]] = []
+    pts: list[float] = []
+    for i, val in enumerate(vals):
+        if val is None:
+            if len(pts) >= 4:
+                segments.append(pts)
+            pts = []
+            continue
+        x = pad_l + (i / denom_x) * pw
+        vc = v_min if val < v_min else (v_max if val > v_max else val)
+        y = pad_t + ph - ((vc - v_min) / span_v) * ph
+        pts.extend((x, y))
+    if len(pts) >= 4:
+        segments.append(pts)
+    return segments
+
+
+# ---------------------------------------------------------------------------
+# Persistent Canvas Views (static grid built once per resize; data updated via coords)
+# ---------------------------------------------------------------------------
+class VoltageChartView:
+    def __init__(self, canvas) -> None:
+        self.cv = canvas
+        self._size: Optional[tuple[int, int]] = None
+        self._pad = (34, 10, 20, 16)
+        self._ina_lines: list[int] = []
+        self._can_lines: list[int] = []
+
+    def _rebuild_static(self, w: int, h: int) -> None:
+        self.cv.delete("all")
+        self._ina_lines.clear()
+        self._can_lines.clear()
+        self._size = (w, h)
+        pad_l, pad_r, pad_t, pad_b = self._pad
+        pw, ph = max(20, w - pad_l - pad_r), max(20, h - pad_t - pad_b)
+        v_min, v_max = 8.0, 16.0
+
+        self.cv.create_line(pad_l, 8, pad_l + 14, 8, fill=ACCENT_GREEN, width=2)
+        self.cv.create_text(pad_l + 18, 8, text="INA228", anchor="w", fill=FG_MUTED, font=("DejaVu Sans Mono", 7))
+        self.cv.create_line(pad_l + 78, 8, pad_l + 92, 8, fill=ACCENT_YELLOW, width=2)
+        self.cv.create_text(pad_l + 96, 8, text="0x12A* B5/8", anchor="w", fill=FG_MUTED, font=("DejaVu Sans Mono", 7))
+
+        for v in (8, 10, 12, 14, 16):
+            y = pad_t + ph - ((v - v_min) / (v_max - v_min)) * ph
+            self.cv.create_line(pad_l, y, pad_l + pw, y, fill="#1E2733")
+            self.cv.create_text(pad_l - 6, y, text=f"{v}V", anchor="e", fill=FG_DIM, font=("DejaVu Sans Mono", 7))
+
+        self._can_lines.append(self.cv.create_line(0, 0, 0, 0, fill=ACCENT_YELLOW, width=2, state="hidden"))
+        self._ina_lines.append(self.cv.create_line(0, 0, 0, 0, fill=ACCENT_GREEN, width=2, state="hidden"))
+
+    def _update_series(self, pool: list[int], segments: list[list[float]], color: str) -> None:
+        while len(pool) < len(segments):
+            pool.append(self.cv.create_line(0, 0, 0, 0, fill=color, width=2, state="hidden"))
+        for idx, seg in enumerate(segments):
+            item = pool[idx]
+            self.cv.coords(item, *seg)
+            self.cv.itemconfigure(item, state="normal")
+        for idx in range(len(segments), len(pool)):
+            self.cv.itemconfigure(pool[idx], state="hidden")
+
+    def update(self, ina_v, can_v, w: int, h: int) -> None:
+        if self._size != (w, h):
+            self._rebuild_static(w, h)
+        pad_l, pad_r, pad_t, pad_b = self._pad
+        pw, ph = max(20, w - pad_l - pad_r), max(20, h - pad_t - pad_b)
+        self._update_series(self._can_lines, _split_segments(can_v, 8.0, 16.0, pad_l, pad_t, pw, ph), ACCENT_YELLOW)
+        self._update_series(self._ina_lines, _split_segments(ina_v, 8.0, 16.0, pad_l, pad_t, pw, ph), ACCENT_GREEN)
+
+
+class CurrentBarView:
+    def __init__(self, canvas) -> None:
+        self.cv = canvas
+        self._width: Optional[int] = None
+        self._fill_rect = None
+        self._val_txt = None
+        self._last_txt_sig = None
+
+    def _rebuild_static(self, w: int) -> None:
+        self.cv.delete("all")
+        self._width = w
+        self._last_txt_sig = None
+        mid = w // 2
+        self.cv.create_rectangle(10, 20, w - 10, 42, fill=BG_BAR, outline="")
+        self._fill_rect = self.cv.create_rectangle(mid, 22, mid, 40, fill=ACCENT_CYAN, outline="", state="hidden")
+        self.cv.create_line(mid, 16, mid, 46, fill=FG_MUTED, width=2)
+        self.cv.create_text(14, 52, text="-10A", anchor="w", fill=FG_DIM, font=("DejaVu Sans Mono", 7))
+        self.cv.create_text(mid, 52, text="0A", fill=FG_DIM, font=("DejaVu Sans Mono", 7))
+        self.cv.create_text(w - 14, 52, text="+10A", anchor="e", fill=FG_DIM, font=("DejaVu Sans Mono", 7))
+        self._val_txt = self.cv.create_text(mid, 9, text="— A", fill=FG_MUTED, font=("DejaVu Sans Mono", 9, "bold"))
+
+    def update(self, curr_a: Optional[float], w: int) -> None:
+        w = max(200, w)
+        if self._width != w:
+            self._rebuild_static(w)
+        mid = w // 2
+        if curr_a is None:
+            self.cv.itemconfigure(self._fill_rect, state="hidden")
+            sig = ("— A", FG_MUTED)
+        else:
+            span = (w - 20) / 2.0
+            frac = max(-1.0, min(1.0, curr_a / 10.0))
+            x2 = mid + frac * span
+            col = ACCENT_CYAN if curr_a >= 0 else ACCENT_AMBER
+            self.cv.coords(self._fill_rect, min(mid, x2), 22, max(mid, x2), 40)
+            self.cv.itemconfigure(self._fill_rect, fill=col, state="normal")
+            sig = (f"{curr_a:+.3f} A", col)
+        if sig != self._last_txt_sig:
+            self._last_txt_sig = sig
+            self.cv.itemconfigure(self._val_txt, text=sig[0], fill=sig[1])
+
+
+class GyroBarsView:
+    def __init__(self, canvas) -> None:
+        self.cv = canvas
+        self._w = 228
+        self._mid = 114
+        self._max_dps = 250.0
+        self._labels: list[int] = []
+        self._bars: list[int] = []
+        self._last_txt: list[str] = ["", "", ""]
+
+        for idx, (label, col) in enumerate([("GX", ACCENT_CYAN), ("GY", ACCENT_GREEN), ("GZ", ACCENT_AMBER)]):
+            y = 34 + idx * 60
+            tid = self.cv.create_text(
+                12, y - 11, text=f"{label}: +0.0 °/s", anchor="w",
+                fill=FG_TEXT, font=("DejaVu Sans Mono", 9, "bold"),
+            )
+            self.cv.create_rectangle(12, y, self._w - 12, y + 24, fill=BG_BAR, outline="")
+            bid = self.cv.create_rectangle(self._mid, y + 2, self._mid, y + 22, fill=col, outline="")
+            self.cv.create_line(self._mid, y - 2, self._mid, y + 26, fill=FG_MUTED)
+            self._labels.append(tid)
+            self._bars.append(bid)
+
+    def update(self, gx: float, gy: float, gz: float) -> None:
+        mid = self._mid
+        max_span = mid - 14
+        for idx, (label, val) in enumerate((("GX", gx), ("GY", gy), ("GZ", gz))):
+            y = 34 + idx * 60
+            frac = max(-1.0, min(1.0, val / self._max_dps))
+            x2 = mid + frac * max_span
+            self.cv.coords(self._bars[idx], min(mid, x2), y + 2, max(mid, x2), y + 22)
+            txt = f"{label}: {val:+.1f} °/s"
+            if txt != self._last_txt[idx]:
+                self._last_txt[idx] = txt
+                self.cv.itemconfigure(self._labels[idx], text=txt)
+
+
+class CabinChartView:
+    def __init__(self, canvas) -> None:
+        self.cv = canvas
+        self._size: Optional[tuple[int, int]] = None
+        self._pad = (42, 36, 20, 12)
+        self._co2_line = None
+        self._rh_line = None
+
+    def _rebuild_static(self, w: int, h: int) -> None:
+        self.cv.delete("all")
+        self._size = (w, h)
+        pad_l, pad_r, pad_t, pad_b = self._pad
+        pw, ph = max(20, w - pad_l - pad_r), max(20, h - pad_t - pad_b)
+
+        self.cv.create_line(pad_l, 8, pad_l + 14, 8, fill=ACCENT_MINT, width=2)
+        self.cv.create_text(pad_l + 18, 8, text="CO₂ ppm", anchor="w", fill=FG_MUTED, font=("DejaVu Sans Mono", 7))
+        self.cv.create_line(pad_l + 82, 8, pad_l + 96, 8, fill=ACCENT_BLUE, width=2)
+        self.cv.create_text(pad_l + 100, 8, text="%RH", anchor="w", fill=FG_MUTED, font=("DejaVu Sans Mono", 7))
+
+        for ppm in (400, 1000, 1500, 2000, 2500):
+            y = pad_t + ph - ((ppm - 400.0) / 2100.0) * ph
+            self.cv.create_line(pad_l, y, pad_l + pw, y, fill="#1E2733")
+            self.cv.create_text(pad_l - 6, y, text=str(ppm), anchor="e", fill=FG_DIM, font=("DejaVu Sans Mono", 7))
+        for rh in (0, 50, 100):
+            y = pad_t + ph - (rh / 100.0) * ph
+            self.cv.create_text(pad_l + pw + 6, y, text=f"{rh}%", anchor="w", fill=ACCENT_BLUE, font=("DejaVu Sans Mono", 7))
+
+        self._rh_line = self.cv.create_line(0, 0, 0, 0, fill=ACCENT_BLUE, width=2, state="hidden")
+        self._co2_line = self.cv.create_line(0, 0, 0, 0, fill=ACCENT_MINT, width=2, state="hidden")
+
+    def update(self, co2_vals, rh_vals, w: int, h: int) -> None:
+        if self._size != (w, h):
+            self._rebuild_static(w, h)
+        pad_l, pad_r, pad_t, pad_b = self._pad
+        pw, ph = max(20, w - pad_l - pad_r), max(20, h - pad_t - pad_b)
+
+        rh_segs = _split_segments(rh_vals, 0.0, 100.0, pad_l, pad_t, pw, ph)
+        if rh_segs:
+            self.cv.coords(self._rh_line, *rh_segs[0])
+            self.cv.itemconfigure(self._rh_line, state="normal")
+        else:
+            self.cv.itemconfigure(self._rh_line, state="hidden")
+
+        co2_segs = _split_segments(co2_vals, 400.0, 2500.0, pad_l, pad_t, pw, ph)
+        if co2_segs:
+            self.cv.coords(self._co2_line, *co2_segs[0])
+            self.cv.itemconfigure(self._co2_line, state="normal")
+        else:
+            self.cv.itemconfigure(self._co2_line, state="hidden")
+
+
+# Backwards-compatible functional wrappers (reuse persistent view per canvas if called directly)
+_VIEW_CACHE: dict[int, Any] = {}
+
+
+def draw_voltage_chart(chart_cv, ina_v, can_v, w: int, h: int) -> None:
+    key = id(chart_cv)
+    view = _VIEW_CACHE.get(key)
+    if not isinstance(view, VoltageChartView) or view.cv is not chart_cv:
+        view = VoltageChartView(chart_cv)
+        _VIEW_CACHE[key] = view
+    view.update(ina_v, can_v, w, h)
+
+
+def draw_current_bar(curr_cv, curr_a: Optional[float], w: int) -> None:
+    key = id(curr_cv)
+    view = _VIEW_CACHE.get(key)
+    if not isinstance(view, CurrentBarView) or view.cv is not curr_cv:
+        view = CurrentBarView(curr_cv)
+        _VIEW_CACHE[key] = view
+    view.update(curr_a, w)
+
+
+def draw_gyro_bars(gyr_cv, gx: float, gy: float, gz: float) -> None:
+    key = id(gyr_cv)
+    view = _VIEW_CACHE.get(key)
+    if not isinstance(view, GyroBarsView) or view.cv is not gyr_cv:
+        view = GyroBarsView(gyr_cv)
+        _VIEW_CACHE[key] = view
+    view.update(gx, gy, gz)
+
+
+def draw_cabin_chart(cab_chart_cv, co2_vals, rh_vals, w: int, h: int) -> None:
+    key = id(cab_chart_cv)
+    view = _VIEW_CACHE.get(key)
+    if not isinstance(view, CabinChartView) or view.cv is not cab_chart_cv:
+        view = CabinChartView(cab_chart_cv)
+        _VIEW_CACHE[key] = view
+    view.update(co2_vals, rh_vals, w, h)
+
+
+def _center_geometry(root, width: int, height: int) -> str:
+    """Centers a modal over `root` while clamping cleanly within display bounds."""
+    root.update_idletasks()
+    sw = max(width, root.winfo_screenwidth())
+    sh = max(height, root.winfo_screenheight())
+    rw = root.winfo_width() if root.winfo_width() > 100 else sw
+    rh = root.winfo_height() if root.winfo_height() > 100 else sh
+    pos_x = max(0, min(sw - width, root.winfo_rootx() + (rw - width) // 2))
+    pos_y = max(0, min(sh - height, root.winfo_rooty() + (rh - height) // 2))
+    return f"{width}x{height}+{pos_x}+{pos_y}"
+
+
+def _safe_grab(win, tries: int = 10) -> None:
+    """Brings a Toplevel above fullscreen windows and grabs focus once viewable."""
+    import tkinter as tk
+
     try:
-        return float(val)
-    except (TypeError, ValueError):
-        return None
+        win.attributes("-topmost", True)
+        win.lift()
+    except tk.TclError:
+        pass
+
+    def _apply(left: int) -> None:
+        try:
+            if not win.winfo_exists():
+                return
+            if not win.winfo_viewable():
+                if left > 0:
+                    win.after(30, lambda: _apply(left - 1))
+                return
+            win.attributes("-topmost", True)
+            win.lift()
+            win.grab_set()
+            win.focus_force()
+        except tk.TclError:
+            pass
+
+    win.after(20, lambda: _apply(tries))
 
 
-def _pick(data: dict[str, Any], *keys: str) -> Any:
-    for key in keys:
-        if key in data and data[key] is not None:
-            return data[key]
-    return None
+def open_sw_update_dialog(
+    root,
+    controller: LoggerController,
+    btn_fw_update,
+    on_shutdown=None,
+    on_restart=None,
+) -> None:
+    import tkinter as tk
 
+    if is_os_shutdown_requested() or controller.fw_update_active.is_set():
+        return
 
-def c_to_f(temp_c: Optional[float]) -> Optional[float]:
-    if temp_c is None:
-        return None
-    return temp_c * 9.0 / 5.0 + 32.0
+    modal_w, modal_h = 680, 430
+    modal = tk.Toplevel(root)
+    modal.title("Yukon SW Update & Power")
+    modal.geometry(_center_geometry(root, modal_w, modal_h))
+    modal.configure(bg=BG_CARD)
+    modal.transient(root)
+    _safe_grab(modal)
 
+    tk.Label(
+        modal,
+        text=(
+            f"GitHub curl -> {UPDATE_TARGET_DIR} "
+            f"({len(PYTHON_UPDATE_FILES)} .py modules + {FW_BIN_NAME}) -> Flash Feather"
+        ),
+        bg=BG_CARD, fg=FG_TEXT, font=("DejaVu Sans", 9, "bold"),
+        anchor="w", wraplength=650,
+    ).pack(fill="x", padx=12, pady=(10, 4))
 
-def _cardinal_from_deg(deg: float) -> str:
-    dirs = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
-    idx = int((deg + 22.5) // 45.0) % 8
-    return dirs[idx]
+    out_box = tk.Text(
+        modal, bg=BG_WELL, fg=FG_TEXT, font=("DejaVu Sans Mono", 8),
+        relief="flat", height=11, state="disabled", undo=False, insertontime=0, insertofftime=0,
+    )
+    out_box.pack(fill="both", expand=True, padx=12, pady=(4, 6))
 
+    btn_row = tk.Frame(modal, bg=BG_CARD)
+    btn_row.pack(fill="x", padx=12, pady=(0, 8))
 
-class SectionCard(tk.Frame):
-    """Dark grouped sensor card with header, divider, and status indicator dot."""
+    # --- System Power / Shutdown Section ---
+    pwr_outer = tk.Frame(
+        modal, bg=BG_CARD_ALT, highlightbackground=BORDER_SUBTLE, highlightthickness=1
+    )
+    pwr_outer.pack(fill="x", padx=12, pady=(0, 12))
+    tk.Frame(pwr_outer, bg=ACCENT_RED, height=2).pack(fill="x", side="top")
 
-    def __init__(self, parent: tk.Widget, title: str, show_dot: bool = True, **kwargs):
-        super().__init__(
-            parent,
-            bg=C["card"],
-            highlightbackground=C["divider"],
-            highlightthickness=1,
-            **kwargs,
-        )
-        header = tk.Frame(self, bg=C["card"])
-        header.pack(fill="x", padx=8, pady=(5, 3))
+    pwr_body = tk.Frame(pwr_outer, bg=BG_CARD_ALT)
+    pwr_body.pack(fill="x", padx=10, pady=8)
 
-        self.title_lbl = tk.Label(
-            header,
-            text=title.upper(),
-            bg=C["card"],
-            fg=C["accent"],
-            font=("TkDefaultFont", 8, "bold"),
-            anchor="w",
-        )
-        self.title_lbl.pack(side="left")
+    pwr_text = tk.Frame(pwr_body, bg=BG_CARD_ALT)
+    pwr_text.pack(side="left", fill="x", expand=True, padx=(0, 10))
+    tk.Label(
+        pwr_text, text="SYSTEM POWER", bg=BG_CARD_ALT, fg=ACCENT_RED,
+        font=("DejaVu Sans", 8, "bold"), anchor="w",
+    ).pack(fill="x")
+    tk.Label(
+        pwr_text,
+        text="Sends LOG_OFF and SHUTDOWN to Feather M4, finalizes CSV logs, then powers off the Raspberry Pi.",
+        bg=BG_CARD_ALT, fg=FG_MUTED, font=("DejaVu Sans", 8),
+        anchor="w", justify="left", wraplength=470,
+    ).pack(fill="x", pady=(2, 0))
 
-        self.dot_canvas: Optional[tk.Canvas] = None
-        self._dot_id: Optional[int] = None
-        if show_dot:
-            self.dot_canvas = tk.Canvas(
-                header, width=10, height=10, bg=C["card"], highlightthickness=0
-            )
-            self._dot_id = self.dot_canvas.create_oval(1, 1, 9, 9, fill=C["muted"], outline="")
-            self.dot_canvas.pack(side="right", pady=1)
+    ui_q: queue.Queue[Optional[str]] = queue.Queue()
+    update_result: dict[str, Any] = {
+        "py_updated": False,
+        "py_updated_count": 0,
+        "fw_flashed": False,
+        "py_failed": [],
+    }
+    confirm_ref: list[Optional[tk.Toplevel]] = [None]
 
-        tk.Frame(self, bg=C["divider"], height=1).pack(fill="x", padx=6)
+    def append_line(text: str) -> None:
+        out_box.config(state="normal")
+        out_box.insert("end", text + "\n")
+        out_box.see("end")
+        out_box.config(state="disabled")
 
-        self.body = tk.Frame(self, bg=C["card"])
-        self.body.pack(fill="both", expand=True, padx=8, pady=5)
+    append_line("Ready. If Wi-Fi/network is connected, curl will download from:")
+    append_line(f"  {GITHUB_RAW_BASE}")
+    append_line(f"  - {len(PYTHON_UPDATE_FILES)} Python modules:")
+    for idx in range(0, len(PYTHON_UPDATE_FILES), 4):
+        chunk = ", ".join(PYTHON_UPDATE_FILES[idx:idx + 4])
+        append_line(f"      {chunk}")
+    append_line(f"  - Firmware: {FW_BIN_NAME}")
+    append_line("All .py files validate before replacing (all-or-nothing).")
+    append_line("Tap 'Restart Logger' after update to reload updated modules.")
+    append_line("Ensure only YukonFeather is plugged in (or TARGET_SERIAL_NUMBER is set).")
 
-    def set_online(self, online: Optional[bool]) -> None:
-        if self.dot_canvas is None or self._dot_id is None:
+    def set_action_buttons(enabled: bool) -> None:
+        st = "normal" if enabled else "disabled"
+        if modal.winfo_exists():
+            btn_flash.config(state=st)
+            btn_restart.config(state=st)
+            btn_close.config(state=st)
+            btn_shutdown.config(state="disabled" if (not enabled or is_os_shutdown_requested()) else "normal")
+
+    def poll_queue() -> None:
+        try:
+            while True:
+                item = ui_q.get_nowait()
+                if item is None:
+                    if btn_fw_update.winfo_exists():
+                        btn_fw_update.config(state="normal")
+                    set_action_buttons(True)
+                    if modal.winfo_exists() and update_result.get("py_updated"):
+                        btn_restart.config(bg=ACCENT_AMBER, fg="#081018")
+                    return
+                if modal.winfo_exists():
+                    append_line(item)
+        except queue.Empty:
+            pass
+        if modal.winfo_exists():
+            modal.after(100, poll_queue)
+
+    def start_update() -> None:
+        if is_os_shutdown_requested():
+            append_line("Shutdown requested — update blocked.")
             return
-        if online is True:
-            color = C["good"]
-        elif online is False:
-            color = C["bad"]
-        else:
-            color = C["muted"]
-        self.dot_canvas.itemconfig(self._dot_id, fill=color)
+        controller.fw_update_active.set()
+        update_result["py_updated"] = False
+        update_result["py_updated_count"] = 0
+        update_result["fw_flashed"] = False
+        update_result["py_failed"] = []
+        btn_restart.config(bg="#263547", fg=ACCENT_CYAN)
+        btn_fw_update.config(state="disabled")
+        set_action_buttons(False)
+        append_line("\n--- Starting Update ---")
 
+        def worker() -> None:
+            try:
+                run_feather_fw_update(controller, ui_q.put, result_info=update_result)
+            finally:
+                controller.fw_update_active.clear()
+                ui_q.put(None)
 
-class TempReadout(tk.Frame):
-    """Emphasized Fahrenheit readout with smaller Celsius line underneath."""
+        threading.Thread(target=worker, name="fw_update", daemon=True).start()
+        modal.after(100, poll_queue)
 
-    def __init__(
-        self,
-        parent: tk.Widget,
-        label: str = "TEMP",
-        f_font_size: int = 18,
-        c_font_size: int = 9,
-    ):
-        super().__init__(parent, bg=C["card"])
-        tk.Label(
-            self,
-            text=label,
-            bg=C["card"],
-            fg=C["muted"],
-            font=("TkDefaultFont", 7, "bold"),
-        ).pack(anchor="center")
-
-        self.f_var = tk.StringVar(value="--.- °F")
-        self.c_var = tk.StringVar(value="--.- °C")
-
-        tk.Label(
-            self,
-            textvariable=self.f_var,
-            bg=C["card"],
-            fg=C["text"],
-            font=("TkDefaultFont", f_font_size, "bold"),
-        ).pack(anchor="center")
-
-        tk.Label(
-            self,
-            textvariable=self.c_var,
-            bg=C["card"],
-            fg=C["muted"],
-            font=("TkDefaultFont", c_font_size),
-        ).pack(anchor="center")
-
-    def set_celsius(self, temp_c: Optional[float]) -> None:
-        if temp_c is None:
-            self.f_var.set("--.- °F")
-            self.c_var.set("--.- °C")
+    def do_restart() -> None:
+        if controller.fw_update_active.is_set():
+            append_line("Restart blocked while firmware update is active.")
             return
-        temp_f = c_to_f(temp_c)
-        self.f_var.set(f"{temp_f:.1f} °F")
-        self.c_var.set(f"{temp_c:.1f} °C")
-
-
-class MetricBlock(tk.Frame):
-    """Compact labeled numeric readout block with optional secondary line."""
-
-    def __init__(
-        self,
-        parent: tk.Widget,
-        label: str,
-        default_val: str = "--",
-        font_size: int = 15,
-        sub_default: str = "",
-    ):
-        super().__init__(parent, bg=C["card"])
-        tk.Label(
-            self,
-            text=label,
-            bg=C["card"],
-            fg=C["muted"],
-            font=("TkDefaultFont", 7, "bold"),
-        ).pack(anchor="center")
-
-        self.val_var = tk.StringVar(value=default_val)
-        self.val_lbl = tk.Label(
-            self,
-            textvariable=self.val_var,
-            bg=C["card"],
-            fg=C["text"],
-            font=("TkDefaultFont", font_size, "bold"),
-        )
-        self.val_lbl.pack(anchor="center")
-
-        self.sub_var: Optional[tk.StringVar] = None
-        if sub_default != "" or sub_default is None:
-            self.sub_var = tk.StringVar(value=sub_default or "")
-            tk.Label(
-                self,
-                textvariable=self.sub_var,
-                bg=C["card"],
-                fg=C["muted"],
-                font=("TkDefaultFont", 8),
-            ).pack(anchor="center")
-
-    def set(self, value: str, color: Optional[str] = None, sub: Optional[str] = None) -> None:
-        self.val_var.set(value)
-        if color is not None:
-            self.val_lbl.config(fg=color)
-        if sub is not None and self.sub_var is not None:
-            self.sub_var.set(sub)
-
-
-class KeyValueRow(tk.Frame):
-    """Single-line label/value pair with monospace value for crisp alignment."""
-
-    def __init__(self, parent: tk.Widget, label: str, default: str = "--", font_size: int = 9):
-        super().__init__(parent, bg=C["card"])
-        tk.Label(
-            self,
-            text=label,
-            bg=C["card"],
-            fg=C["muted"],
-            font=("TkDefaultFont", font_size),
-            anchor="w",
-        ).pack(side="left")
-        self.val_var = tk.StringVar(value=default)
-        self.val_lbl = tk.Label(
-            self,
-            textvariable=self.val_var,
-            bg=C["card"],
-            fg=C["text"],
-            font=("TkFixedFont", font_size, "bold"),
-            anchor="e",
-        )
-        self.val_lbl.pack(side="right")
-
-    def set(self, value: str, color: Optional[str] = None) -> None:
-        self.val_var.set(value)
-        if color is not None:
-            self.val_lbl.config(fg=color)
-
-
-class GForceBubble(tk.Frame):
-    """LSM6DSOX 2D g-force bubble target with peak marker and axis readouts."""
-
-    def __init__(self, parent: tk.Widget, size: int = 116, max_g: float = 2.0):
-        super().__init__(parent, bg=C["card"])
-        self.size = size
-        self.max_g = max_g
-        self.peak_g = 0.0
-
-        self.canvas = tk.Canvas(
-            self, width=size, height=size, bg=C["surface"], highlightthickness=0
-        )
-        self.canvas.pack(anchor="center")
-
-        self.readout_var = tk.StringVar(value="X:+0.00  Y:+0.00  Z:+1.00 g")
-        tk.Label(
-            self,
-            textvariable=self.readout_var,
-            bg=C["card"],
-            fg=C["text"],
-            font=("TkFixedFont", 8),
-        ).pack(anchor="center", pady=(3, 0))
-
-        bottom = tk.Frame(self, bg=C["card"])
-        bottom.pack(fill="x", pady=(1, 0))
-        self.peak_var = tk.StringVar(value="Peak: 0.00 g")
-        tk.Label(
-            bottom,
-            textvariable=self.peak_var,
-            bg=C["card"],
-            fg=C["muted"],
-            font=("TkDefaultFont", 8),
-        ).pack(side="left")
-        tk.Button(
-            bottom,
-            text="Reset Peak",
-            command=self.reset_peak,
-            bg=C["button"],
-            fg=C["text"],
-            activebackground=C["button_hover"],
-            activeforeground=C["text"],
-            relief="flat",
-            font=("TkDefaultFont", 7),
-            padx=5,
-            pady=1,
-        ).pack(side="right")
-
-        self._draw_static()
-        self.dot_id = self.canvas.create_oval(
-            0, 0, 0, 0, fill=C["accent"], outline=C["text"], width=1
-        )
-        self.update_g(0.0, 0.0, 1.0)
-
-    def _draw_static(self) -> None:
-        s = self.size
-        c = s / 2.0
-        r_max = c - 8
-        for frac in (0.25, 0.5, 0.75, 1.0):
-            r = r_max * frac
-            self.canvas.create_oval(
-                c - r, c - r, c + r, c + r, outline=C["divider"], width=1
-            )
-        self.canvas.create_line(c, 8, c, s - 8, fill=C["divider"], dash=(2, 2))
-        self.canvas.create_line(8, c, s - 8, c, fill=C["divider"], dash=(2, 2))
-        self.canvas.create_text(c, 10, text="F", fill=C["muted"], font=("TkDefaultFont", 6))
-        self.canvas.create_text(c, s - 10, text="B", fill=C["muted"], font=("TkDefaultFont", 6))
-        self.canvas.create_text(10, c, text="L", fill=C["muted"], font=("TkDefaultFont", 6))
-        self.canvas.create_text(s - 10, c, text="R", fill=C["muted"], font=("TkDefaultFont", 6))
-
-    def reset_peak(self) -> None:
-        self.peak_g = 0.0
-        self.peak_var.set("Peak: 0.00 g")
-
-    def update_g(
-        self, gx: Optional[float], gy: Optional[float], gz: Optional[float]
-    ) -> None:
-        x = gx if gx is not None else 0.0
-        y = gy if gy is not None else 0.0
-        z = gz if gz is not None else 0.0
-
-        lat_mag = math.hypot(x, y)
-        if lat_mag > self.peak_g:
-            self.peak_g = lat_mag
-            self.peak_var.set(f"Peak: {self.peak_g:.2f} g")
-
-        c = self.size / 2.0
-        r_max = c - 10
-        clamped_mag = min(lat_mag, self.max_g)
-        if lat_mag > 1e-6:
-            nx = (x / lat_mag) * (clamped_mag / self.max_g)
-            ny = (-y / lat_mag) * (clamped_mag / self.max_g)
+        if is_os_shutdown_requested():
+            return
+        try:
+            modal.destroy()
+        except tk.TclError:
+            pass
+        if on_restart is not None:
+            on_restart()
         else:
-            nx = ny = 0.0
+            restart_requested.set()
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
 
-        px = c + nx * r_max
-        py = c + ny * r_max
-        dot_r = 6
-        color = C["good"] if lat_mag < 0.6 else (C["warn"] if lat_mag < 1.1 else C["bad"])
-        self.canvas.coords(self.dot_id, px - dot_r, py - dot_r, px + dot_r, py + dot_r)
-        self.canvas.itemconfig(self.dot_id, fill=color)
-        self.readout_var.set(f"X:{x:+.2f}  Y:{y:+.2f}  Z:{z:+.2f} g")
+    def open_shutdown_confirm() -> None:
+        if controller.fw_update_active.is_set():
+            append_line("Shutdown blocked while firmware update is active.")
+            return
+        if is_os_shutdown_requested():
+            return
+        existing = confirm_ref[0]
+        if existing is not None and existing.winfo_exists():
+            _safe_grab(existing)
+            return
 
+        cw, ch = 460, 220
+        cmodal = tk.Toplevel(modal)
+        confirm_ref[0] = cmodal
+        cmodal.title("Confirm Shutdown")
+        cmodal.geometry(_center_geometry(modal, cw, ch))
+        cmodal.configure(bg=BG_CARD)
+        cmodal.transient(modal)
+        _safe_grab(cmodal)
 
-class MagnetometerCompass(tk.Frame):
-    """LIS3MDL circular compass rose with heading needle and raw uT values."""
-
-    def __init__(self, parent: tk.Widget, size: int = 110):
-        super().__init__(parent, bg=C["card"])
-        self.size = size
-
-        self.canvas = tk.Canvas(
-            self, width=size, height=size, bg=C["surface"], highlightthickness=0
-        )
-        self.canvas.pack(anchor="center")
-
-        self.heading_var = tk.StringVar(value="---° --")
+        tk.Frame(cmodal, bg=ACCENT_RED, height=3).pack(fill="x", side="top")
         tk.Label(
-            self,
-            textvariable=self.heading_var,
-            bg=C["card"],
-            fg=C["text"],
-            font=("TkDefaultFont", 10, "bold"),
-        ).pack(anchor="center", pady=(2, 0))
-
-        self.raw_var = tk.StringVar(value="uT X:-- Y:-- Z:--")
+            cmodal, text="Confirm Raspberry Pi Shutdown",
+            bg=BG_CARD, fg=ACCENT_RED, font=("DejaVu Sans", 12, "bold"), anchor="w",
+        ).pack(fill="x", padx=16, pady=(14, 6))
         tk.Label(
-            self,
-            textvariable=self.raw_var,
-            bg=C["card"],
-            fg=C["muted"],
-            font=("TkFixedFont", 8),
-        ).pack(anchor="center")
-
-        self._draw_static()
-        c = size / 2.0
-        self.needle_id = self.canvas.create_line(
-            c, c, c, 18, fill=C["accent"], width=3, arrow=tk.LAST
-        )
-        self.tail_id = self.canvas.create_line(
-            c, c, c, size - 22, fill=C["muted"], width=2
-        )
-        self.canvas.create_oval(c - 3, c - 3, c + 3, c + 3, fill=C["text"], outline="")
-
-    def _draw_static(self) -> None:
-        s = self.size
-        c = s / 2.0
-        r = c - 8
-        self.canvas.create_oval(c - r, c - r, c + r, c + r, outline=C["divider"], width=2)
-        for deg in range(0, 360, 30):
-            rad = math.radians(deg - 90)
-            inner = r - (8 if deg % 90 == 0 else 4)
-            self.canvas.create_line(
-                c + math.cos(rad) * inner,
-                c + math.sin(rad) * inner,
-                c + math.cos(rad) * r,
-                c + math.sin(rad) * r,
-                fill=C["muted"] if deg % 90 == 0 else C["divider"],
-                width=2 if deg % 90 == 0 else 1,
-            )
-        self.canvas.create_text(c, 16, text="N", fill=C["bad"], font=("TkDefaultFont", 7, "bold"))
-        self.canvas.create_text(c, s - 16, text="S", fill=C["muted"], font=("TkDefaultFont", 7))
-        self.canvas.create_text(16, c, text="W", fill=C["muted"], font=("TkDefaultFont", 7))
-        self.canvas.create_text(s - 16, c, text="E", fill=C["muted"], font=("TkDefaultFont", 7))
-
-    def update_mag(
-        self,
-        mx: Optional[float],
-        my: Optional[float],
-        mz: Optional[float],
-        heading_deg: Optional[float] = None,
-    ) -> None:
-        if heading_deg is None and mx is not None and my is not None:
-            heading_deg = (math.degrees(math.atan2(my, mx)) + 360.0) % 360.0
-
-        c = self.size / 2.0
-        r_tip = c - 18
-        r_tail = c - 26
-        if heading_deg is not None:
-            rad = math.radians(heading_deg - 90.0)
-            self.canvas.coords(
-                self.needle_id,
-                c,
-                c,
-                c + math.cos(rad) * r_tip,
-                c + math.sin(rad) * r_tip,
-            )
-            self.canvas.coords(
-                self.tail_id,
-                c,
-                c,
-                c - math.cos(rad) * r_tail,
-                c - math.sin(rad) * r_tail,
-            )
-            self.heading_var.set(f"{heading_deg:05.1f}° {_cardinal_from_deg(heading_deg)}")
-        else:
-            self.heading_var.set("---° --")
-
-        if mx is not None and my is not None and mz is not None:
-            self.raw_var.set(f"uT {mx:+.0f} {my:+.0f} {mz:+.0f}")
-        else:
-            self.raw_var.set("uT X:-- Y:-- Z:--")
-
-
-class SensorsTab(tk.Frame):
-    """Unified Sensors tab combining SCD-30, INA228, LSM6DSOX, LIS3MDL, and GPS."""
-
-    def __init__(self, parent: tk.Widget):
-        super().__init__(parent, bg=C["bg"])
-
-        # Balanced 3-column grid filling full 7-inch screen space
-        self.columnconfigure(0, weight=1, uniform="col")
-        self.columnconfigure(1, weight=1, uniform="col")
-        self.columnconfigure(2, weight=1, uniform="col")
-        self.rowconfigure(0, weight=1)
-
-        # --- Column 0: Motion (LSM6DSOX + LIS3MDL) ---
-        col_motion = tk.Frame(self, bg=C["bg"])
-        col_motion.grid(row=0, column=0, sticky="nsew", padx=(6, 3), pady=6)
-        col_motion.rowconfigure(0, weight=1)
-        col_motion.rowconfigure(1, weight=1)
-        col_motion.columnconfigure(0, weight=1)
-
-        self.card_imu = SectionCard(col_motion, "LSM6DSOX · Accel / Gyro")
-        self.card_imu.grid(row=0, column=0, sticky="nsew", pady=(0, 3))
-        self.g_bubble = GForceBubble(self.card_imu.body, size=116, max_g=2.0)
-        self.g_bubble.pack(fill="both", expand=True)
-        self.gyro_var = tk.StringVar(value="Gyro °/s  X:--  Y:--  Z:--")
+            cmodal,
+            text="This will stop logging, send LOG_OFF and SHUTDOWN to the Feather M4, "
+                 "save & sync the CSV log, and safely shut down the Raspberry Pi.",
+            bg=BG_CARD, fg=FG_TEXT, font=("DejaVu Sans", 9),
+            anchor="w", justify="left", wraplength=428,
+        ).pack(fill="x", padx=16, pady=(0, 6))
         tk.Label(
-            self.card_imu.body,
-            textvariable=self.gyro_var,
-            bg=C["card"],
-            fg=C["muted"],
-            font=("TkFixedFont", 7),
-        ).pack(anchor="center", pady=(1, 0))
+            cmodal,
+            text="Wait until the Pi activity LED stops blinking before removing power.",
+            bg=BG_CARD, fg=FG_MUTED, font=("DejaVu Sans", 8),
+            anchor="w", justify="left", wraplength=428,
+        ).pack(fill="x", padx=16, pady=(0, 12))
 
-        self.card_mag = SectionCard(col_motion, "LIS3MDL · Magnetometer")
-        self.card_mag.grid(row=1, column=0, sticky="nsew", pady=(3, 0))
-        self.compass = MagnetometerCompass(self.card_mag.body, size=110)
-        self.compass.pack(fill="both", expand=True)
+        c_btn_row = tk.Frame(cmodal, bg=BG_CARD)
+        c_btn_row.pack(fill="x", side="bottom", padx=16, pady=(0, 14))
 
-        # --- Column 1: Environment & Power (SCD-30 + INA228) ---
-        col_env = tk.Frame(self, bg=C["bg"])
-        col_env.grid(row=0, column=1, sticky="nsew", padx=3, pady=6)
-        col_env.rowconfigure(0, weight=1)
-        col_env.rowconfigure(1, weight=1)
-        col_env.columnconfigure(0, weight=1)
+        def cancel_confirm() -> None:
+            confirm_ref[0] = None
+            try:
+                cmodal.grab_release()
+                cmodal.destroy()
+            except tk.TclError:
+                pass
+            if modal.winfo_exists():
+                _safe_grab(modal)
 
-        self.card_scd = SectionCard(col_env, "SCD-30 · Cabin Air")
-        self.card_scd.grid(row=0, column=0, sticky="nsew", pady=(0, 3))
-        scd_grid = self.card_scd.body
-        scd_grid.columnconfigure(0, weight=1)
-        scd_grid.columnconfigure(1, weight=1)
-        scd_grid.rowconfigure(0, weight=1)
-        scd_grid.rowconfigure(1, weight=1)
-
-        self.scd_co2 = MetricBlock(
-            scd_grid, "CO2 (ppm)", "--", font_size=22, sub_default="Air Quality"
-        )
-        self.scd_co2.grid(row=0, column=0, columnspan=2, sticky="nsew", pady=(0, 4))
-
-        tk.Frame(scd_grid, bg=C["divider"], height=1).grid(
-            row=1, column=0, columnspan=2, sticky="new", pady=(0, 4)
-        )
-
-        self.scd_temp = TempReadout(scd_grid, label="TEMP", f_font_size=17, c_font_size=9)
-        self.scd_temp.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
-
-        self.scd_rh = MetricBlock(scd_grid, "HUMIDITY", "--.- %", font_size=17)
-        self.scd_rh.grid(row=1, column=1, sticky="nsew", pady=(6, 0))
-
-        self.card_ina = SectionCard(col_env, "INA228 · Vehicle Power")
-        self.card_ina.grid(row=1, column=0, sticky="nsew", pady=(3, 0))
-        ina_grid = self.card_ina.body
-        ina_grid.columnconfigure(0, weight=1)
-        ina_grid.columnconfigure(1, weight=1)
-        ina_grid.rowconfigure(0, weight=1)
-        ina_grid.rowconfigure(1, weight=1)
-        ina_grid.rowconfigure(2, weight=1)
-
-        self.ina_volt = MetricBlock(ina_grid, "BUS VOLTAGE", "--.-- V", font_size=17)
-        self.ina_volt.grid(row=0, column=0, sticky="nsew")
-
-        self.ina_curr = MetricBlock(ina_grid, "CURRENT", "--.-- A", font_size=17)
-        self.ina_curr.grid(row=0, column=1, sticky="nsew")
-
-        tk.Frame(ina_grid, bg=C["divider"], height=1).grid(
-            row=1, column=0, columnspan=2, sticky="new", pady=(2, 2)
-        )
-
-        self.ina_pwr = MetricBlock(ina_grid, "POWER", "--.- W", font_size=15)
-        self.ina_pwr.grid(row=1, column=0, sticky="nsew", pady=(5, 0))
-
-        self.ina_temp = TempReadout(ina_grid, label="DIE TEMP", f_font_size=14, c_font_size=8)
-        self.ina_temp.grid(row=1, column=1, sticky="nsew", pady=(5, 0))
-
-        self.ina_shunt = KeyValueRow(ina_grid, "Shunt:", "-- mV", font_size=9)
-        self.ina_shunt.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-
-        # --- Column 2: Ultimate GPS V3 ---
-        col_gps = tk.Frame(self, bg=C["bg"])
-        col_gps.grid(row=0, column=2, sticky="nsew", padx=(3, 6), pady=6)
-        col_gps.rowconfigure(0, weight=1)
-        col_gps.columnconfigure(0, weight=1)
-
-        self.card_gps = SectionCard(col_gps, "Ultimate GPS V3")
-        self.card_gps.grid(row=0, column=0, sticky="nsew")
-        gps_body = self.card_gps.body
-
-        fix_bar = tk.Frame(gps_body, bg=C["card"])
-        fix_bar.pack(fill="x", pady=(0, 6))
-        self.gps_fix_var = tk.StringVar(value="NO FIX")
-        self.gps_fix_lbl = tk.Label(
-            fix_bar,
-            textvariable=self.gps_fix_var,
-            bg=C["bad"],
-            fg="#FFFFFF",
-            font=("TkDefaultFont", 8, "bold"),
-            padx=8,
-            pady=2,
-        )
-        self.gps_fix_lbl.pack(side="left")
-        self.gps_sat_var = tk.StringVar(value="Sats: --")
-        tk.Label(
-            fix_bar,
-            textvariable=self.gps_sat_var,
-            bg=C["card"],
-            fg=C["text"],
-            font=("TkFixedFont", 9, "bold"),
-        ).pack(side="right")
-
-        self.gps_speed = MetricBlock(
-            gps_body, "SPEED", "--.- mph", font_size=22, sub_default="--.- km/h"
-        )
-        self.gps_speed.pack(fill="x", pady=(2, 6))
-
-        tk.Frame(gps_body, bg=C["divider"], height=1).pack(fill="x", pady=4)
-
-        self.gps_lat = KeyValueRow(gps_body, "Latitude:", "--")
-        self.gps_lat.pack(fill="x", pady=2)
-        self.gps_lon = KeyValueRow(gps_body, "Longitude:", "--")
-        self.gps_lon.pack(fill="x", pady=2)
-        self.gps_alt = KeyValueRow(gps_body, "Altitude:", "-- ft (-- m)")
-        self.gps_alt.pack(fill="x", pady=2)
-        self.gps_course = KeyValueRow(gps_body, "Course:", "--°")
-        self.gps_course.pack(fill="x", pady=2)
-        self.gps_hdop = KeyValueRow(gps_body, "HDOP:", "--")
-        self.gps_hdop.pack(fill="x", pady=2)
-
-        tk.Frame(gps_body, bg=C["divider"], height=1).pack(fill="x", pady=6)
-
-        tk.Label(
-            gps_body,
-            text="GPS DATE / TIME",
-            bg=C["card"],
-            fg=C["muted"],
-            font=("TkDefaultFont", 7, "bold"),
-        ).pack(anchor="center")
-        self.gps_time_var = tk.StringVar(value="--/--/---- --:--:--")
-        tk.Label(
-            gps_body,
-            textvariable=self.gps_time_var,
-            bg=C["card"],
-            fg=C["text"],
-            font=("TkFixedFont", 10, "bold"),
-        ).pack(anchor="center", pady=(2, 0))
-
-    def update_data(self, data: dict[str, Any]) -> None:
-        """Safely refresh all sensor cards using defensive .get() lookups."""
-        # --- SCD-30 ---
-        co2 = _to_float(_pick(data, "co2_ppm", "scd_co2", "co2"))
-        scd_t = _to_float(_pick(data, "scd_temp_c", "temp_c", "cabin_temp_c"))
-        scd_rh = _to_float(_pick(data, "scd_humidity", "humidity", "rh"))
-        scd_online = data.get("scd_online", co2 is not None or scd_t is not None)
-        self.card_scd.set_online(bool(scd_online) if scd_online is not None else None)
-        if co2 is not None:
-            if co2 < 1000:
-                col, label = C["good"], "Fresh"
-            elif co2 < 2000:
-                col, label = C["warn"], "Moderate"
+        def execute_shutdown() -> None:
+            if controller.fw_update_active.is_set():
+                cancel_confirm()
+                append_line("Shutdown blocked while firmware update is active.")
+                return
+            confirm_ref[0] = None
+            try:
+                cmodal.grab_release()
+                cmodal.destroy()
+            except tk.TclError:
+                pass
+            try:
+                modal.destroy()
+            except tk.TclError:
+                pass
+            if on_shutdown is not None:
+                on_shutdown()
             else:
-                col, label = C["bad"], "High — Ventilate"
-            self.scd_co2.set(f"{co2:.0f}", color=col, sub=label)
-        else:
-            self.scd_co2.set("--", color=C["text"], sub="Waiting...")
-        self.scd_temp.set_celsius(scd_t)
-        self.scd_rh.set(f"{scd_rh:.1f} %" if scd_rh is not None else "--.- %")
+                request_os_shutdown("ui")
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
 
-        # --- INA228 ---
-        ina_v = _to_float(_pick(data, "ina_v", "bus_v", "voltage_v", "voltage"))
-        ina_a = _to_float(_pick(data, "ina_a", "current_a", "current"))
-        ina_w = _to_float(_pick(data, "ina_w", "power_w", "power"))
-        if ina_w is None and ina_v is not None and ina_a is not None:
-            ina_w = ina_v * ina_a
-        ina_shunt_mv = _to_float(_pick(data, "ina_shunt_mv", "shunt_mv"))
-        ina_temp_c = _to_float(_pick(data, "ina_temp_c", "die_temp_c"))
-        ina_online = data.get("ina_online", ina_v is not None or ina_a is not None)
-        self.card_ina.set_online(bool(ina_online) if ina_online is not None else None)
-        if ina_v is not None:
-            v_col = C["good"] if ina_v >= 12.2 else (C["warn"] if ina_v >= 11.8 else C["bad"])
-            self.ina_volt.set(f"{ina_v:.2f} V", color=v_col)
-        else:
-            self.ina_volt.set("--.-- V", color=C["text"])
-        self.ina_curr.set(f"{ina_a:+.2f} A" if ina_a is not None else "--.-- A")
-        self.ina_pwr.set(f"{ina_w:.1f} W" if ina_w is not None else "--.- W")
-        self.ina_temp.set_celsius(ina_temp_c)
-        self.ina_shunt.set(f"{ina_shunt_mv:+.2f} mV" if ina_shunt_mv is not None else "-- mV")
+        cmodal.protocol("WM_DELETE_WINDOW", cancel_confirm)
 
-        # --- LSM6DSOX ---
-        ax = _to_float(_pick(data, "ax", "accel_x", "gx_g"))
-        ay = _to_float(_pick(data, "ay", "accel_y", "gy_g"))
-        az = _to_float(_pick(data, "az", "accel_z", "gz_g"))
-        gx = _to_float(_pick(data, "gx", "gyro_x"))
-        gy = _to_float(_pick(data, "gy", "gyro_y"))
-        gz = _to_float(_pick(data, "gz", "gyro_z"))
-        imu_online = data.get("imu_online", ax is not None or gx is not None)
-        self.card_imu.set_online(bool(imu_online) if imu_online is not None else None)
-        self.g_bubble.update_g(ax, ay, az)
-        if gx is not None and gy is not None and gz is not None:
-            self.gyro_var.set(f"Gyro °/s  X:{gx:+.1f}  Y:{gy:+.1f}  Z:{gz:+.1f}")
-        else:
-            self.gyro_var.set("Gyro °/s  X:--  Y:--  Z:--")
+        tk.Button(
+            c_btn_row, text="Cancel", bg="#263547", fg=FG_TEXT,
+            activebackground="#364B63", font=("DejaVu Sans", 9, "bold"),
+            relief="flat", padx=20, pady=8, command=cancel_confirm,
+        ).pack(side="left")
 
-        # --- LIS3MDL ---
-        mx = _to_float(_pick(data, "mx", "mag_x"))
-        my = _to_float(_pick(data, "my", "mag_y"))
-        mz = _to_float(_pick(data, "mz", "mag_z"))
-        hdg = _to_float(_pick(data, "mag_heading", "heading_deg"))
-        mag_online = data.get("mag_online", mx is not None or my is not None)
-        self.card_mag.set_online(bool(mag_online) if mag_online is not None else None)
-        self.compass.update_mag(mx, my, mz, heading_deg=hdg)
+        tk.Button(
+            c_btn_row, text="Confirm Shutdown", bg="#A82428", fg="white",
+            activebackground="#D13438", font=("DejaVu Sans", 9, "bold"),
+            relief="flat", padx=20, pady=8, command=execute_shutdown,
+        ).pack(side="right")
 
-        # --- GPS ---
-        fix_raw = data.get("gps_fix")
-        has_fix = bool(fix_raw) if fix_raw is not None else False
-        sats = _pick(data, "gps_sats", "sats")
-        lat = _to_float(_pick(data, "gps_lat", "lat"))
-        lon = _to_float(_pick(data, "gps_lon", "lon"))
-        speed_mph = _to_float(_pick(data, "gps_speed_mph", "speed_mph"))
-        speed_kmh = _to_float(_pick(data, "gps_speed_kmh", "speed_kmh"))
-        if speed_mph is None and speed_kmh is not None:
-            speed_mph = speed_kmh * 0.621371
-        if speed_kmh is None and speed_mph is not None:
-            speed_kmh = speed_mph / 0.621371
-        alt_m = _to_float(_pick(data, "gps_alt_m", "alt_m"))
-        course = _to_float(_pick(data, "gps_course", "course_deg"))
-        hdop = _to_float(_pick(data, "gps_hdop", "hdop"))
-        gps_dt = _pick(data, "gps_datetime", "gps_time")
+    def close_modal() -> None:
+        if not controller.fw_update_active.is_set():
+            modal.destroy()
 
-        self.card_gps.set_online(has_fix)
-        if has_fix:
-            self.gps_fix_var.set("FIX LOCKED")
-            self.gps_fix_lbl.config(bg=C["good"])
-        else:
-            self.gps_fix_var.set("NO FIX")
-            self.gps_fix_lbl.config(bg=C["bad"])
-        self.gps_sat_var.set(f"Sats: {sats}" if sats is not None else "Sats: --")
-        self.gps_speed.set(
-            f"{speed_mph:.1f} mph" if speed_mph is not None else "--.- mph",
-            sub=f"{speed_kmh:.1f} km/h" if speed_kmh is not None else "--.- km/h",
-        )
-        self.gps_lat.set(f"{lat:.5f}" if lat is not None else "--")
-        self.gps_lon.set(f"{lon:.5f}" if lon is not None else "--")
-        if alt_m is not None:
-            alt_ft = alt_m * 3.28084
-            self.gps_alt.set(f"{alt_ft:.0f} ft ({alt_m:.0f} m)")
-        else:
-            self.gps_alt.set("-- ft (-- m)")
-        self.gps_course.set(f"{course:.1f}°" if course is not None else "--°")
-        self.gps_hdop.set(f"{hdop:.2f}" if hdop is not None else "--")
-        self.gps_time_var.set(str(gps_dt) if gps_dt else "--/--/---- --:--:--")
+    modal.protocol("WM_DELETE_WINDOW", close_modal)
 
+    btn_flash = tk.Button(
+        btn_row, text="Update & Flash", bg=ACCENT_BLUE, fg="#081018",
+        font=("DejaVu Sans", 9, "bold"), relief="flat", padx=16, pady=7, command=start_update,
+    )
+    btn_flash.pack(side="left")
 
-class UpdateProgressDialog(tk.Toplevel):
-    """Modal pop-up window showing SW Update progress and curl/bossac output."""
+    btn_restart = tk.Button(
+        btn_row, text="Restart Logger", bg="#263547", fg=ACCENT_CYAN,
+        activebackground="#364B63", font=("DejaVu Sans", 9, "bold"),
+        relief="flat", padx=14, pady=7, command=do_restart,
+    )
+    btn_restart.pack(side="left", padx=(8, 0))
 
-    def __init__(self, parent: tk.Widget, title: str = "YukonFeather SW Update"):
-        super().__init__(parent)
-        self.title(title)
-        self.configure(bg=C["bg"])
-        self.geometry("680x390")
-        self.transient(parent)
-        self.grab_set()
-        self.protocol("WM_DELETE_WINDOW", self._on_close_attempt)
-        self._running = True
+    btn_close = tk.Button(
+        btn_row, text="Close", bg="#263547", fg=FG_TEXT,
+        font=("DejaVu Sans", 9, "bold"), relief="flat", padx=16, pady=7, command=close_modal,
+    )
+    btn_close.pack(side="right")
 
-        self.status_var = tk.StringVar(value="Starting update...")
-        tk.Label(
-            self,
-            textvariable=self.status_var,
-            bg=C["bg"],
-            fg=C["accent"],
-            font=("TkDefaultFont", 11, "bold"),
-            anchor="w",
-        ).pack(fill="x", padx=12, pady=(10, 4))
-
-        self.pbar = ttk.Progressbar(self, mode="indeterminate")
-        self.pbar.pack(fill="x", padx=12, pady=(0, 8))
-        self.pbar.start(15)
-
-        log_frame = tk.Frame(
-            self, bg=C["surface"], highlightbackground=C["divider"], highlightthickness=1
-        )
-        log_frame.pack(fill="both", expand=True, padx=12, pady=(0, 8))
-
-        self.log_text = tk.Text(
-            log_frame,
-            bg=C["surface"],
-            fg=C["text"],
-            font=("TkFixedFont", 8),
-            wrap="word",
-            state="disabled",
-            relief="flat",
-        )
-        sb = tk.Scrollbar(log_frame, command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.log_text.pack(side="left", fill="both", expand=True, padx=4, pady=4)
-
-        btn_row = tk.Frame(self, bg=C["bg"])
-        btn_row.pack(fill="x", padx=12, pady=(0, 10))
-        self.close_btn = tk.Button(
-            btn_row,
-            text="Running...",
-            command=self.destroy,
-            state="disabled",
-            bg=C["button"],
-            fg=C["text"],
-            font=("TkDefaultFont", 9, "bold"),
-            padx=14,
-            pady=4,
-            relief="flat",
-        )
-        self.close_btn.pack(side="right")
-
-    def _on_close_attempt(self) -> None:
-        if not self._running:
-            self.destroy()
-
-    def set_status(self, text: str) -> None:
-        self.status_var.set(text)
-
-    def append_log(self, line: str) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", line + "\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
-
-    def finish(self, ok: bool, summary: str) -> None:
-        self._running = False
-        self.pbar.stop()
-        self.pbar.configure(mode="determinate", maximum=100, value=100)
-        self.status_var.set(("SUCCESS: " if ok else "FAILED: ") + summary)
-        self.close_btn.configure(text="Close", state="normal")
+    btn_shutdown = tk.Button(
+        pwr_body, text="Shutdown Pi", bg="#A82428", fg="white",
+        activebackground="#D13438", font=("DejaVu Sans", 9, "bold"),
+        relief="flat", padx=16, pady=8, command=open_shutdown_confirm,
+    )
+    btn_shutdown.pack(side="right")
